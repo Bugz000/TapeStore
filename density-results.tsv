@@ -1,0 +1,13 @@
+files	workload	mode	protection	raw_bytes	tape_bytes	row_bytes	record_metadata_bytes	page_packed_bytes	index_bytes	index_layout	pack_ms	scan_ms	open_ms	seek_ms	verify_ms
+2000	audit-shaped	previous-utf8	parity	1274252	3431120	385	112000	546917	22900	classic	561	152	105	56	117
+2000	audit-shaped	compact-utf8	parity	1274252	2962960	385	80000	487363	4264	implicit	463	108	108	43	96
+2000	audit-shaped	compact-utf16le	parity	1274252	1985568	258	80000	487363	4264	implicit	478	103	55	32	88
+2000	audit-shaped	previous-utf8	checksums	1274252	2285360	385	112000	546917	22900	classic	290	106	63	34	104
+2000	audit-shaped	compact-utf8	checksums	1274252	1977360	385	80000	487363	4264	implicit	289	73	64	32	76
+2000	audit-shaped	compact-utf16le	checksums	1274252	1325088	258	80000	487363	4264	implicit	287	103	49	32	80
+2000	dataset	previous-utf8	parity	5083959	5796560	385	172000	871972	90970	classic	679	204	140	75	209
+2000	dataset	compact-utf8	parity	5083959	5322240	385	140000	807649	76273	implicit	798	198	170	75	209
+2000	dataset	compact-utf16le	parity	5083959	3566592	258	140000	807649	76273	implicit	731	164	88	64	209
+2000	dataset	previous-utf8	checksums	5083959	3862320	385	172000	871972	90970	classic	449	172	119	87	153
+2000	dataset	compact-utf8	checksums	5083959	3548160	385	140000	807649	76273	implicit	612	189	120	63	208
+2000	dataset	compact-utf16le	checksums	5083959	2377728	258	140000	807649	76273	implicit	518	177	77	65	152
