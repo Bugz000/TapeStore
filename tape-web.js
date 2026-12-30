@@ -7,6 +7,7 @@ const { Readable } = require('node:stream')
 const { pipeline } = require('node:stream/promises')
 const { TapeDB, TapeDBError } = require('./tape-db')
 const { postgrest } = require('./tape-postgrest')
+const { TapeStore } = require('./tape-store')
 
 const EDIT_LIMIT = 12 * 1024 * 1024
 const IMPORT_LIMIT = 32 * 1024 * 1024
@@ -102,12 +103,7 @@ async function route(db, request, response, url) {
 		}
 		case 'POST /api/file': return send(response, db.putFile(get('path'), await body(request, EDIT_LIMIT)), 201)
 		case 'POST /api/remove-file': return send(response, db.deleteFile(get('path')))
-		case 'GET /api/preview': {
-			const rows = Buffer.alloc(8 * 385)
-			const fd = fs.openSync(db.store.filePath, 'r')
-			try { return send(response, { rows: rows.subarray(0, fs.readSync(fd, rows, 0, rows.length, 0)).toString('utf8') }) }
-			finally { fs.closeSync(fd) }
-		}
+		case 'GET /api/preview': return send(response, { rows: TapeStore.preview(db.store.filePath) })
 		default: throw new TapeDBError('route not found', 404)
 	}
 }
@@ -152,7 +148,7 @@ function makeServer(db) {
 
 function run([file, ...args]) {
 	if (!file || file === '--help') {
-		console.log('Usage: node tape-web.js <tape> [--port 8787] [--create] [--read-only] [--no-parity]')
+		console.log('Usage: node tape-web.js <tape> [--port 8787] [--create] [--read-only] [--no-parity] [--utf16le]')
 		return
 	}
 	let port = 8787
@@ -162,6 +158,7 @@ function run([file, ...args]) {
 		else if (args[i] === '--create') options.create = true
 		else if (args[i] === '--read-only') options.readOnly = true
 		else if (args[i] === '--no-parity') options.redundancy = false
+		else if (args[i] === '--utf16le') options.rowEncoding = 'utf16le'
 		else throw new Error('unknown option ' + args[i])
 	}
 	if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('port must be an integer from 0 to 65535')

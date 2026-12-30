@@ -6,8 +6,8 @@ const { TapeStore } = require('./tape-store')
 
 const HELP = `Usage: node tape-cli.js <command> <tape> [arguments]
 
-  create <tape> [--no-parity]           Create an empty tape
-  pack <tape> <directory> [--no-parity] Archive a directory
+  create <tape> [--no-parity] [--utf16le]           Create an empty tape
+  pack <tape> <directory> [--no-parity] [--utf16le] Archive a directory
   ls <tape> [directory] [after]          List up to 1,000 entries
   stat <tape> <path>                     Show indexed metadata
   info <tape>                            Show tape and segment counts
@@ -36,20 +36,15 @@ async function run([command, file, ...args]) {
 	if (!command || command === '--help' || command === '-h') { console.log(HELP); return }
 	if (!file) throw new Error('missing tape path; run with --help')
 	if (command === 'create' || command === 'pack') {
-		const options = { redundancy: !args.includes('--no-parity') }
-		const inputs = args.filter(arg => arg !== '--no-parity')
+		const options = { redundancy: !args.includes('--no-parity'), rowEncoding: args.includes('--utf16le') ? 'utf16le' : 'utf8' }
+		const inputs = args.filter(arg => arg !== '--no-parity' && arg !== '--utf16le')
 		if (command === 'create') json(TapeStore.bulkLoad(file, [], options))
 		else { requireArgs(inputs, 1); json(await TapeStore.ingestDirectory(inputs[0], file, options)) }
 		return
 	}
 	if (command === 'preview') {
 		const count = Number(args[0] ?? 6)
-		if (!Number.isInteger(count) || count < 1 || count > 200) throw new Error('preview row count must be between 1 and 200')
-		const fd = fs.openSync(file, 'r')
-		try {
-			const data = Buffer.alloc(385 * count)
-			process.stdout.write(data.subarray(0, fs.readSync(fd, data, 0, data.length, 0)))
-		} finally { fs.closeSync(fd) }
+		process.stdout.write(TapeStore.preview(file, count))
 		return
 	}
 	const readOnly = ['ls', 'stat', 'get', 'info', 'extract', 'verify'].includes(command)
