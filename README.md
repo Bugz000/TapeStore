@@ -14,7 +14,7 @@ TapeStore is a local JSON document store and file archive in a single Braille ta
 | Embedded document store | `const { TapeDB } = require('./tape-db')` |
 | Embedded archive engine | `const { TapeStore } = require('./tape-store')` |
 
-The browser workspace prints its address, normally `http://127.0.0.1:8787/`. Open it yourself. Add `--port 0` for a free port, or `--read-only` to browse an existing tape without writes. The Windows GUI starts its own local backend and closes it when you close the window. Use one writer for a tape at a time. Direct CLI writes against an already open workspace can leave that workspace with a stale index until reopened.
+The browser workspace prints its address, normally `http://127.0.0.1:8787/`. Open it yourself. Add `--port 0` for a free port, or `--read-only` to browse an existing tape without writes. The Windows GUI starts its own local backend and closes it when you close the window. Use one writer for a tape at a time. Direct CLI writes against an already open workspace can leave that workspace with a stale index until reopened. If a parity-protected tape is damaged while open, Compact reloads the physical rows, confirms the segment indexes still match, and writes the recovered records into a fresh tape. The compact operation keeps the previous file as a backup.
 
 ## Benchmark summary
 

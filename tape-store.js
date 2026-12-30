@@ -1879,6 +1879,7 @@ class TapeStore {
 		const expected = block.subarray(12, 44).toString('hex')
 		const raw = zlib.inflateRawSync(block.subarray(44), { maxOutputLength: Math.max(1, rawLength) })
 		if (raw.length !== rawLength || sha256(raw) !== expected) throw new Error('tape index integrity check failed')
+		this.indexDigest = expected
 		if (marker === 'IDXI') return decodeImplicitIndex(raw)
 		return JSON.parse(raw.toString('utf8')).map(([path, id, sequence, frameOffset, frameLength, type, pageOffset, pageLength]) => ({
 			path, id: id ?? path, sequence, frameOffset, frameLength, kind: ['record', 'directory', 'tombstone'][type], pageOffset, pageLength
@@ -2225,6 +2226,11 @@ class TapeStore {
 		const temp = this.filePath + '.rewrite-' + process.pid + '-' + crypto.randomBytes(4).toString('hex')
 		const backup = this.filePath + '.previous-' + Date.now()
 		const result = TapeStore._writeTape(temp, records, { ...this.options, extraDirectories, redundancy: this._redundant(), rowEncoding: this.rowLayout.encoding })
+		try { this._checkWriteSnapshot() }
+		catch (error) {
+			fs.rmSync(temp, { force: true })
+			throw error
+		}
 		fs.closeSync(this.fd)
 		this.closed = true
 		try {
@@ -2258,14 +2264,30 @@ class TapeStore {
 		return sequence
 	}
 
-	_withWriteLock(action) {
+	_checkWriteSnapshot(allowRecovery = false) {
+		const current = fs.statSync(this.filePath)
+		const opened = fs.fstatSync(this.fd)
+		const changed = () => new Error('tape changed since it was opened')
+		if (current.dev !== opened.dev || current.ino !== opened.ino) throw changed()
+		if (current.size === (this.openSize ?? 0) && (this.openMtime === undefined || current.mtimeMs === this.openMtime)) return
+		if (!allowRecovery) throw changed()
+		// Compaction can use fresh physical row positions when the logical tape is identical.
+		const previous = this.segments || [this]
+		this._reload(reopened => {
+			const snapshot = fs.fstatSync(reopened.fd)
+			const parts = reopened.segments || [reopened]
+			if (snapshot.dev !== current.dev || snapshot.ino !== current.ino || snapshot.size !== current.size ||
+				snapshot.mtimeMs !== current.mtimeMs || reopened.openMtime !== snapshot.mtimeMs ||
+				reopened.rowLayout.encoding !== this.rowLayout.encoding || parts.length !== previous.length ||
+				parts.some((part, i) => !part._sameSegment(previous[i].info) || part.indexDigest !== previous[i].indexDigest)) throw changed()
+		})
+	}
+
+	_withWriteLock(action, allowRecovery = false) {
 		const lockPath = this.filePath + '.lock'
 		const lock = fs.openSync(lockPath, 'wx')
 		try {
-			const current = fs.statSync(this.filePath)
-			const opened = fs.fstatSync(this.fd)
-			if (current.ino !== opened.ino || current.size !== (this.openSize ?? 0) ||
-				(this.openMtime !== undefined && current.mtimeMs !== this.openMtime)) throw new Error('tape changed since it was opened')
+			this._checkWriteSnapshot(allowRecovery)
 			return action()
 		} finally {
 			fs.closeSync(lock)
@@ -2346,8 +2368,13 @@ class TapeStore {
 		this.pending.clear()
 	}
 
-	_reload() {
+	_reload(validate) {
 		const reopened = TapeStore.open(this.filePath, { ...this.options, skipIndex: false })
+		try { validate?.(reopened) }
+		catch (error) {
+			reopened.close(false)
+			throw error
+		}
 		if (!this.closed) fs.closeSync(this.fd)
 		Object.assign(this, reopened)
 		this.index = { find: (_, key) => this._find(key) }
@@ -2356,7 +2383,7 @@ class TapeStore {
 	maintain(options = {}) {
 		this.assertOpen()
 		if (this.readOnly) throw new Error('tape was opened read-only')
-		const directories = this.indexEntries.filter(item => item.kind === 'directory').map(item => item.path)
+		if (this.pending.size) throw new Error('commit staged writes before compacting')
 		const store = this
 		function* live() {
 			let count = 0
@@ -2366,7 +2393,10 @@ class TapeStore {
 				if (++count % 1000 === 0) options.progress?.({ records: count })
 			}
 		}
-		return this._replace(live(), directories)
+		return this._withWriteLock(() => {
+			const directories = this.indexEntries.filter(item => item.kind === 'directory').map(item => item.path)
+			return this._replaceLocked(live(), directories)
+		}, true)
 	}
 
 	close(commit = true) {
