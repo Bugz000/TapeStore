@@ -1,0 +1,13 @@
+workload	mode	files	im	files_per_s	allocated_4k_bytes	read_gain_pct	space_saved_pct	seek_p95_ms
+dataset-1	RAW FILES (baseline)	60	IM+0	5264	245760	0	0	0.236
+dataset-2	RAW FILES (baseline)	60	IM+0	5107	245760	0	0	0.217
+dataset-3	RAW FILES (baseline)	60	IM+0	5441	245760	0	0	0.189
+tiny	RAW FILES (baseline)	160	IM+0	5696	655360	0	0	0.173
+repeated	RAW FILES (baseline)	100	IM+0	5701	409600	0	0	0.189
+unique	RAW FILES (baseline)	80	IM+0	5740	327680	0	0	0.278
+dataset-1	Tape / text pages (default)	60	IM+53	8987	180224	70.731	26.667	2.66
+dataset-2	Tape / text pages (default)	60	IM+75	11179	176128	118.891	28.333	0.746
+dataset-3	Tape / text pages (default)	60	IM+70	11293	176128	107.559	28.333	0.671
+tiny	Tape / text pages (default)	160	IM+1104	51573	40960	805.496	93.75	0.126
+repeated	Tape / text pages (default)	100	IM+354	27057	94208	374.569	77	0.187
+unique	Tape / text pages (default)	80	IM+6	10250	524288	78.587	-60	0.285

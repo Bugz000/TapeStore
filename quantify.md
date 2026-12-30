@@ -1,6 +1,6 @@
 # TapeStore benchmark specification
 
-Run `node tape-evaluate.js` from the TapeStore directory. `bench/v8/evaluation.tsv` gives one row per configuration, with the principal comparisons first. `bench/v8/evaluation.json` also includes recovery and transaction results. Each tape is capped at 5,000,000 bytes and the runner stops starting cases before the five minute limit. It samples up to 180 files from `dataset/` and adds deterministic tiny, identical and unique fixtures. Keep the dataset selection, settings, hardware and Node version consistent when comparing revisions.
+Run `node tape-evaluate.js` from the TapeStore directory. `tsv_summary.txt` is the box-drawn view. `tsv_summarised.tsv` gives raw and default-tape rows for each workload. `evaluation.tsv` includes every configuration with the principal comparisons first. All three start with the actual measurements of raw files. The dataset baseline reads individual files directly from `dataset/`. Every tape row is compared with the raw row for the same workload. `bench/v9/evaluation.json` also includes recovery and transaction results. Each tape is capped at 5,000,000 bytes and the runner stops starting cases before the five minute limit. It samples up to 180 files from `dataset/` and adds deterministic tiny, identical and unique fixtures. Keep the dataset selection, settings, hardware and Node version consistent when comparing revisions.
 
 ## Improvement metric
 
@@ -17,9 +17,9 @@ n           = round(100 × (sqrt(read_ratio × space_ratio) − 1))
 ## Raw-file baseline
 
 - The raw scan reads each original file with Node's `readFileSync`, including its open and close. The tape scan iterates an open store. Both validate returned bytes and report the median of three passes. Report tape open time and open plus scan time separately.
-- The seek comparison uses a deterministic order of up to 32 paths. Tape lookup uses a newly opened store and grows its normal cache during the pass. This is a warm OS cache workload. Time includes reading and decoding file data. Report the median, p95 and total time.
+- The seek comparison uses a deterministic order of up to 32 paths. Tape lookup uses a newly opened store and grows its normal cache during the pass. This is a warm OS cache workload. Time includes reading and decoding file data. Report the median, p95 and total time. The detailed TSV also reports the first seek and the repeat-pass p95 after decoded pages have been cached. The summary uses first-pass p95.
 - Model raw allocation by rounding each nonempty file up to the next 4,096 bytes. Round the whole tape once. Report allocated bytes saved, raw block padding and tape expansion compared with payload. These are modeled allocations and can differ from a real filesystem with resident files, sparse files or compression.
-- Ordinary raw files have zero application header bytes. Filesystem metadata is platform dependent and excluded from the score. Measure tape frame metadata, packed index, compression dictionary, parity and deduplication separately. Report the fixed frame header reduction from v7 to v8. That reduction is a format comparison and is not a savings against a raw application header.
+- Ordinary raw files have zero application header bytes. Filesystem metadata is platform dependent and excluded from the score. Measure tape frame metadata, packed index, compression dictionary, parity and deduplication separately. Report the fixed frame header reduction relative to v7. Page record metadata is counted before page compression. The page byte counts include it in both the decoded and stored sizes.
 
 ## Measurements to retain
 
