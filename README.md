@@ -2,10 +2,20 @@
 
 Experimental Node.js archive library that stores records and virtual paths in a Braille text tape. The library is self-contained in `tape-store.js` and uses Node's built-in modules.
 
-The current v7 format uses 128 visible Braille characters per line, plus a newline. Groups contain data and Reed–Solomon repair cells; up to 16 invalid cells per group can be reconstructed when enough valid metadata remains. Individual cells use 32-bit truncated SHA-256 checks; complete records and the index use SHA-256. Row archive IDs are 16 bits and are not unique identifiers. This is an experimental format and should not yet be the only copy of important data.
+V8 is UTF-8 with no byte order mark. Every physical line contains exactly 128 Braille characters and one LF, including the first and last lines. There is no file header, footer or special index row. The protected data stream inside the rows contains records and an index. Rows repeat the information needed to find the index, and the logical groups are rotated so the index is carried in the ordinary row stream rather than a physical trailer. V7 and earlier formats are unsupported.
 
-Records are compressed individually and repeated 128-byte chunks of the compressed payload can be referenced. Common content types, IDs equal to their paths and lower-case 64-digit hexadecimal filenames are stored compactly. The packed source is limited to 2^40 - 1 bytes, the compressed index to 4 GiB, and writing modifications rewrites the tape. Memory and runtime may impose lower practical limits. Previous versions are not supported. Index rebuilding can recover records when index-only damage exceeds parity, but cannot recover directory-only entries or tombstones that existed only in the lost index.
+Each group protects 32 data cells with 16 Reed–Solomon cells. Up to 16 invalid cells in a group can be reconstructed when enough row metadata survives. The format interleaves neighboring groups to spread local damage. Row metadata and cells use CRC32. Record frames carry a 128-bit SHA-256 prefix and the index carries a full SHA-256 digest. Files, empty directories and deletion markers are recoverable from frames when only the index is lost. `repair` and `rebuild-index` rewrite the tape and retain the previous file as a backup.
 
-Run `node tape-evaluate.js` for small comparisons and recovery checks. It writes under `bench/` and uses up to 120 files from `dataset/` when present. Results are samples, not predictions for all archives. The CLI provides `ls`, `stat`, `get`, `verify`, `maintain` and `rebuild-index` commands; run `node tape-cli.js` for syntax.
+On a healthy tape, opening probes segment boundaries and loads their compressed indexes. Scans and verification use bounded read windows and seek directly within those windows. Appending writes a new protected segment. It reuses the existing in-memory index and leaves prior tape bytes intact. Deduplication uses bounded 128-byte back references inside each segment, so an append does not search the previous payloads. `compact` can consolidate segments and deduplicate again. Small transactions still consume at least one 6,160-byte protected group. A process interruption during the final append copy can leave an incomplete segment. A segment's packed source is limited to just under 1 TiB. Its index and memory can impose lower limits.
 
-The tape's textual layout is intended to resemble physical tape, but physical device support has not been implemented or validated.
+Records use compact IDs, content types and hash filenames. A write can train a bounded shared compression dictionary from its first records, and stores it only when the sampled compression gains cover its cost. Enable `compressionMethod: 'none'` to disable compression, `dictionary: false` to skip training, or `deduplicateBlocks: false` to disable references.
+
+```text
+node tape-cli.js pack notes.tape ./notes
+node tape-cli.js put notes.tape project/today.txt ./today.txt
+node tape-cli.js ls notes.tape project
+node tape-cli.js verify notes.tape
+node tape-cli.js preview notes.tape 3
+```
+
+Run `node tape-cli.js --help` for creation, batch append, move, deletion, extraction, repair and compaction. Run `node tape-evaluate.js` for bounded comparisons and recovery checks, with up to 180 samples from `dataset/`. The TSV, JSON report and sample go to `bench/v8/`. See [quantify.md](quantify.md) for the raw-file baseline and `IM` specification.

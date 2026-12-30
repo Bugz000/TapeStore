@@ -1,158 +1,286 @@
 'use strict'
 
-// Small, bounded comparisons and recovery checks. Outputs only under bench/.
 const fs = require('node:fs')
 const path = require('node:path')
 const crypto = require('node:crypto')
 const { performance } = require('node:perf_hooks')
 const { TapeStore } = require('./tape-store')
-const out = path.join(__dirname, 'bench')
+
+const out = path.join(__dirname, 'bench', 'v8')
+const dataset = path.join(__dirname, 'dataset')
+const maxBytes = 5_000_000
+const started = performance.now()
+const deadline = started + 285_000
+const block = 4096
+const rowBytes = 385
 fs.mkdirSync(out, { recursive: true })
-const deterministic = i => crypto.createHash('sha256').update(String(i)).digest()
-const shared = Buffer.concat(Array.from({ length: 32 }, (_, i) => deterministic(i)))
-const cases = {
-  repeated: Array.from({ length: 80 }, (_, i) => ({ path: `repeated/${i}.bin`, value: shared })),
-  similar: Array.from({ length: 80 }, (_, i) => ({ path: `similar/${i}.bin`, value: Buffer.concat([shared, deterministic(i)]) })),
-  unique: Array.from({ length: 80 }, (_, i) => ({ path: `unique/${i}.bin`, value: Buffer.concat(Array.from({ length: 32 }, (_, j) => deterministic(i * 32 + j))) })),
-  tiny: Array.from({ length: 200 }, (_, i) => ({ path: `notes/${i}.txt`, value: `Entry ${i}: a short archival record with shared text.` }))
+
+const rounded = value => Number(value.toFixed(3))
+const allocated = bytes => Math.ceil(bytes / block) * block
+const compare = (a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0
+const median = values => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)]
+function timed(action) {
+	const start = performance.now()
+	const value = action()
+	return { value, ms: performance.now() - start }
 }
-function collectFiles(directory, output) {
-  if (!fs.existsSync(directory)) return
-  for (const entry of fs.readdirSync(directory, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-    if (output.length >= 120) break
-    const absolute = path.join(directory, entry.name)
-    if (entry.isDirectory()) collectFiles(absolute, output)
-    else if (entry.isFile()) {
-      const size = fs.statSync(absolute).size
-      if (size <= 4096) output.push(absolute)
-    }
-  }
+function reset(name) {
+	const file = path.join(out, name)
+	if (fs.existsSync(file)) fs.unlinkSync(file)
+	return file
 }
-const datasetFiles = []
-collectFiles(path.join(__dirname, 'dataset'), datasetFiles)
-for (let offset = 0; offset < datasetFiles.length; offset += 40) {
-  cases['dataset' + (offset / 40 + 1)] = datasetFiles.slice(offset, offset + 40).map(file => ({ path: path.relative(path.join(__dirname, 'dataset'), file).replace(/\\/g, '/'), value: fs.readFileSync(file) }))
+function checkTime() {
+	if (performance.now() >= deadline) throw new Error('evaluation time budget reached')
 }
+
+function* filesUnder(directory) {
+	for (const entry of fs.readdirSync(directory, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+		const file = path.join(directory, entry.name)
+		if (entry.isDirectory()) yield* filesUnder(file)
+		else if (entry.isFile()) yield file
+	}
+}
+
+function datasetCases() {
+	if (!fs.existsSync(dataset)) return []
+	const roots = fs.readdirSync(dataset, { withFileTypes: true }).filter(entry => entry.isDirectory()).map(entry => path.join(dataset, entry.name)).sort()
+	const chosen = roots.length >= 3 ? [roots[0], roots[Math.floor(roots.length / 2)], roots.at(-1)] : [dataset]
+	const visited = new Set()
+	return chosen.map((root, i) => {
+		const records = []
+		let inspected = 0
+		for (const source of filesUnder(root)) {
+			checkTime()
+			if (++inspected > 2048 || records.length >= (chosen.length === 1 ? 180 : 60)) break
+			if (visited.has(source) || fs.statSync(source).size > 4096) continue
+			visited.add(source)
+			const value = fs.readFileSync(source)
+			if (value.length > 4096) continue
+			records.push({ path: path.relative(dataset, source).split(path.sep).join('/'), source, value })
+		}
+		return { name: 'dataset-' + (i + 1), records: records.sort(compare) }
+	}).filter(item => item.records.length)
+}
+
+function generated(name, count, value) {
+	const directory = path.join(out, 'raw-' + name)
+	fs.mkdirSync(directory, { recursive: true })
+	const records = Array.from({ length: count }, (_, i) => {
+		const virtual = String(i).padStart(4, '0') + '.txt'
+		const source = path.join(directory, virtual)
+		const data = Buffer.from(value(i))
+		fs.writeFileSync(source, data)
+		return { path: virtual, source, value: data }
+	})
+	return { name, records }
+}
+
+function benchmark(group, variant, baseline) {
+	checkTime()
+	const { name, records } = group
+	const file = reset(name + '-' + variant.name + '.tape')
+	const packed = timed(() => TapeStore.bulkLoad(file, records, { ...variant.options, maxTapeBytes: maxBytes }))
+	const opened = timed(() => TapeStore.open(file, { readOnly: true }))
+	const store = opened.value
+	try {
+		const expected = new Map(records.map(r => [r.path, r.value]))
+		let scanBytes = 0
+		const scanMs = median(Array.from({ length: 3 }, () => timed(() => {
+			let count = 0
+			scanBytes = 0
+			for (const record of store.scan()) {
+				if (!expected.get(record.path)?.equals(record.data)) throw new Error('round trip failed for ' + file)
+				scanBytes += record.data.length
+				count++
+			}
+			if (count !== records.length) throw new Error('record count disagrees')
+		}).ms))
+		const seeking = seekOrder(records)
+		const seekStore = TapeStore.open(file, { readOnly: true })
+		let seeks
+		try {
+			seeks = seeking.map(record => {
+				const result = timed(() => seekStore.get(record.path))
+				if (!record.value.equals(result.value?.data)) throw new Error('seek returned the wrong data')
+				return result.ms
+			})
+		} finally { seekStore.close(false) }
+		const verified = timed(() => store.verify())
+		if (!verified.value.repairable) throw new Error(JSON.stringify(verified.value))
+		const stats = packed.value
+		const tapeAllocated = allocated(stats.tape_bytes)
+		const speed = baseline.scanMs / scanMs
+		const space = baseline.allocatedBytes / tapeAllocated
+		const improvement = Math.round(100 * (Math.sqrt(speed * space) - 1))
+		const p95 = values => [...values].sort((a, b) => a - b)[Math.ceil(values.length * .95) - 1]
+		return {
+			case: name, configuration: variant.name, files: records.length,
+			im: 'IM' + (improvement >= 0 ? '+' : '') + improvement, im_points: improvement,
+			input_bytes: scanBytes, raw_4k_bytes: baseline.allocatedBytes, raw_4k_padding_bytes: baseline.allocatedBytes - scanBytes,
+			tape_bytes: stats.tape_bytes, tape_4k_bytes: tapeAllocated, allocated_bytes_saved: baseline.allocatedBytes - tapeAllocated,
+			allocation_saved_pct: rounded(100 * (1 - tapeAllocated / baseline.allocatedBytes)),
+			raw_file_header_bytes: 0, raw_fs_metadata_bytes: null, tape_frame_metadata_bytes: stats.frame_metadata_bytes,
+			fixed_frame_header_bytes: 44, fixed_header_bytes_saved_vs_v7: 16 * records.length,
+			packed_index_bytes: stats.packed_index_bytes, dictionary_bytes: stats.dictionary_bytes,
+			packed_payload_bytes: stats.packed_payload_bytes, dedupe_saved_packed_bytes: stats.deduplicated_bytes,
+			dedupe_blocks: stats.deduplicated_blocks, parity_packed_bytes: stats.parity_bytes, rows: stats.rows,
+			raw_scan_ms: rounded(baseline.scanMs), tape_scan_ms: rounded(scanMs), tape_open_ms: rounded(opened.ms),
+			tape_open_plus_scan_ms: rounded(opened.ms + scanMs), tape_pack_ms: rounded(packed.ms), tape_verify_ms: rounded(verified.ms),
+			raw_files_per_s: Math.round(records.length * 1000 / baseline.scanMs),
+			virtual_files_per_s: Math.round(records.length * 1000 / scanMs),
+			raw_read_mib_per_s: rounded(scanBytes * 1000 / baseline.scanMs / 1048576), tape_read_mib_per_s: rounded(scanBytes * 1000 / scanMs / 1048576),
+			read_speed_ratio: rounded(speed), space_ratio: rounded(space),
+			read_speed_gain_pct: rounded(100 * (speed - 1)),
+			raw_seek_p50_ms: rounded(median(baseline.seeks)), raw_seek_p95_ms: rounded(p95(baseline.seeks)),
+			tape_seek_p50_ms: rounded(median(seeks)), tape_seek_p95_ms: rounded(p95(seeks)),
+			raw_seek_total_ms: rounded(baseline.seeks.reduce((sum, n) => sum + n, 0)), tape_seek_total_ms: rounded(seeks.reduce((sum, n) => sum + n, 0)),
+			read_only_extrapolation_200k_raw_s: rounded(200000 * baseline.scanMs / records.length / 1000),
+			read_only_extrapolation_200k_tape_s: rounded(200000 * scanMs / records.length / 1000),
+			estimated_raw_4k_200k_bytes: Math.round(200000 * baseline.allocatedBytes / records.length),
+			estimated_tape_4k_200k_bytes: Math.round(200000 * tapeAllocated / records.length)
+		}
+	} finally { store.close(false) }
+}
+
+function seekOrder(records) {
+	return records.map((record, i) => ({ record, order: Math.imul(i + 1, 0x9e3779b1) >>> 0 })).sort((a, b) => a.order - b.order).slice(0, 32).map(x => x.record)
+}
+function baseline(records) {
+	const scan = () => {
+		for (const { source, value } of records) if (!fs.readFileSync(source).equals(value)) throw new Error('raw file changed')
+	}
+	scan()
+	return {
+		scanMs: median(Array.from({ length: 3 }, () => timed(scan).ms)),
+		allocatedBytes: records.reduce((sum, r) => sum + allocated(r.value.length), 0),
+		seeks: seekOrder(records).map(record => timed(() => fs.readFileSync(record.source)).ms)
+	}
+}
+
+function geometry(file) {
+	const data = fs.readFileSync(file)
+	if (data.length % rowBytes || !data.toString('utf8').split('\n').slice(0, -1).every(row => /^[\u2800-\u28ff]{128}$/.test(row))) throw new Error('invalid 128-glyph geometry')
+	return data
+}
+function checkRecovery(file, records) {
+	const data = geometry(file)
+	const rows = []
+	for (let offset = 0; offset < data.length; offset += rowBytes) {
+		const meta = TapeStore._parseRowMeta(data.subarray(offset, offset + rowBytes))
+		if (meta) rows.push({ ...meta, offset })
+	}
+	const target = rows.filter(row => row.group === 0)
+	const expected = new Map(records.map(r => [r.path, r.value]))
+	const outcomes = []
+	for (const [kind, recoverable, change] of [
+		['one_data_cell', true, bytes => { bytes[target[0].offset + 2] ^= 1; return bytes }],
+		['sixteen_data_cells', true, bytes => { for (const row of target) bytes[row.offset + 2] ^= 1; return bytes }],
+		['seventeen_data_cells', false, bytes => { for (const row of target) bytes[row.offset + 2] ^= 1; bytes[target[0].offset + 98] ^= 1; return bytes }],
+		['bad_parity', true, bytes => { bytes[target[0].offset + 194] ^= 1; return bytes }],
+		['bad_metadata', true, bytes => { bytes[target[0].offset + 290] ^= 1; return bytes }],
+		['deleted_row', true, bytes => Buffer.concat([bytes.subarray(0, target[0].offset), bytes.subarray(target[0].offset + rowBytes)])],
+		['deleted_32_consecutive_rows', true, bytes => Buffer.concat([bytes.subarray(0, rowBytes), bytes.subarray(33 * rowBytes)])]
+	]) {
+		const damaged = reset('damage-' + kind + '.tape')
+		fs.writeFileSync(damaged, change(Buffer.from(data)))
+		let store
+		let result
+		try {
+			store = TapeStore.open(damaged, { readOnly: true })
+			result = store.verify()
+			if (result.repairable) {
+				const actual = [...store.scan()]
+				if (actual.length !== records.length || actual.some(r => !expected.get(r.path)?.equals(r.data))) throw new Error('recovered bytes differ')
+			}
+		} catch (error) {
+			if (error.message === 'recovered bytes differ') throw error
+			result = { repairable: false, error: error.message }
+		} finally { store?.close(false) }
+		if (result.repairable !== recoverable) throw new Error(kind + ': ' + JSON.stringify(result))
+		outcomes.push({ case: kind, ...result })
+	}
+	return outcomes
+}
+
+function checkAppend(file) {
+	const target = reset('append-check.tape')
+	fs.copyFileSync(file, target)
+	const prior = fs.readFileSync(target)
+	const store = TapeStore.open(target)
+	const removed = [...store.entries()][0].path
+	store.delete(removed)
+	store.add({ path: 'bench/addition.txt', value: 'appended record' })
+	const appended = timed(() => store.commit())
+	store.close(false)
+	const updated = geometry(target)
+	if (!updated.subarray(0, prior.length).equals(prior)) throw new Error('append modified existing bytes')
+	const reopened = TapeStore.open(target)
+	try {
+		if (reopened.get(removed) || reopened.get('bench/addition.txt')?.data.toString() !== 'appended record' || !reopened.verify().repairable) throw new Error('appended view failed')
+		reopened.rebuildIndex()
+		if (reopened.get(removed) || !reopened.verify().repairable) throw new Error('rebuild lost deletion marker')
+	} finally { reopened.close(false) }
+	return { ...appended.value, append_ms: rounded(appended.ms), prefix_preserved: true, rebuild_preserved_deletion: true }
+}
+
+function checkIndexSalvage() {
+	const file = reset('index-salvage.tape')
+	const records = Array.from({ length: 1000 }, (_, i) => ({ path: 'files/' + String(i).padStart(4, '0'), value: 'record ' + i }))
+	records.push({ path: 'gone', kind: 'tombstone' })
+	TapeStore.bulkLoad(file, records, { extraDirectories: ['empty'], maxTapeBytes: maxBytes })
+	const data = geometry(file)
+	const first = TapeStore._parseRowMeta(data.subarray(0, rowBytes))
+	const last = first.groupCount - 1
+	if (first.indexOffset > last * 1024) throw new Error('fixture has no index-only group')
+	let damaged = 0
+	for (let offset = 0; offset < data.length; offset += rowBytes) {
+		if (TapeStore._parseRowMeta(data.subarray(offset, offset + rowBytes)).group !== last) continue
+		data[offset + 2] ^= 1
+		if (!damaged++) data[offset + 98] ^= 1
+	}
+	fs.writeFileSync(file, data)
+	let failed = false
+	try { TapeStore.open(file, { readOnly: true }).close(false) } catch { failed = true }
+	if (!failed) throw new Error('index damage was not detected')
+	const salvage = TapeStore.open(file, { skipIndex: true })
+	try {
+		const result = timed(() => salvage.rebuildIndex())
+		if (result.value.records !== 1000 || !salvage.verify().repairable || salvage.stat('gone')?.kind !== 'tombstone' || salvage.stat('empty')?.kind !== 'directory') throw new Error('index salvage lost files or metadata')
+		return { case: 'unrecoverable_index_only', rebuilt_records: 1000, preserved_directory_and_tombstone: true, rebuild_ms: rounded(result.ms) }
+	} finally { salvage.close(false) }
+}
+
+const real = datasetCases()
+const repeated = generated('repeated', 100, () => Buffer.concat(Array.from({ length: 32 }, (_, i) => crypto.createHash('sha256').update(String(i)).digest())))
+const tiny = generated('tiny', 160, i => 'entry ' + i + ': a compact note with a recurring sentence\n')
+const unique = generated('unique', 80, i => Buffer.concat(Array.from({ length: 32 }, (_, j) => crypto.createHash('sha256').update(i + ':' + j).digest())))
+const cases = [...real, tiny, repeated, unique]
+const variants = [
+	{ name: 'raw-payload', options: { compressionMethod: 'none', deduplicateBlocks: false } },
+	{ name: 'dedupe-only', options: { compressionMethod: 'none' } },
+	{ name: 'deflate', options: { compressionMethod: 'deflate', dictionary: false, deduplicateBlocks: false } },
+	{ name: 'brotli', options: { compressionMethod: 'brotli', dictionary: false, deduplicateBlocks: false } },
+	{ name: 'brotli-dedupe', options: { compressionMethod: 'brotli', dictionary: false } },
+	{ name: 'adaptive-dictionary', options: { compressionMethod: 'brotli' } },
+	{ name: 'deflate-dictionary-fast', options: { compressionMethod: 'deflate', compressionLevel: 1 } },
+	{ name: 'brotli-dictionary-dense', options: { compressionMethod: 'brotli', compressionLevel: 8 } }
+]
 const results = []
-// Exercise metadata above the former 16 GiB boundary without large files.
-for (const sourceLength of [2 ** 34 + 2048, 2 ** 40 - 1]) {
-  const cell = Buffer.alloc(32, 17)
-  const group = Math.ceil(sourceLength / 1024) - 1
-  const row = TapeStore._rowBuffer(123, group, 15, sourceLength, sourceLength - 44, cell, cell, cell)
-  const meta = TapeStore._parseRowMeta(row)
-  if (!meta || meta.group !== group || meta.sourceLength !== sourceLength) throw new Error('large source metadata round trip failed')
-  results.push({ large_source_metadata_bytes: sourceLength, passed: true })
+for (const group of cases) {
+	const raw = baseline(group.records)
+	for (const variant of variants) results.push(benchmark(group, variant, raw))
 }
-const metadataFile = path.join(out, 'metadata-roundtrip.tape')
-if (fs.existsSync(metadataFile)) fs.unlinkSync(metadataFile)
-const metadataRecords = [
-  { path: 'folder/' + 'a'.repeat(64) + '.json', id: 'custom-id', contentType: 'custom/type', value: 'one' },
-  { path: 'é/' + 'b'.repeat(64), id: '', contentType: 'application/json', value: '{}' },
-  { path: 'é/' + 'c'.repeat(64) + '.bin', value: Buffer.from([0, 255, 17]) }
-].sort((a, b) => a.path < b.path ? -1 : 1)
-TapeStore.bulkLoad(metadataFile, metadataRecords)
-const metadataStore = TapeStore.open(metadataFile, { readOnly: true })
-for (const record of metadataRecords) {
-  const read = metadataStore.get(record.path)
-  if (!read || read.id !== (record.id === undefined ? record.path : record.id) || (record.contentType && read.contentType !== record.contentType) || !read.data.equals(Buffer.from(record.value))) throw new Error('metadata round trip failed: ' + record.path)
-}
-if ([...metadataStore.scan()].length !== metadataRecords.length || !metadataStore.verify().repairable) throw new Error('metadata scan failed')
-metadataStore.close(false)
-const rebuildFile = path.join(out, 'rebuild-preserve.tape')
-if (fs.existsSync(rebuildFile)) fs.unlinkSync(rebuildFile)
-TapeStore.bulkLoad(rebuildFile, [{ path: 'gone', kind: 'tombstone' }, { path: 'live', value: 'value' }], { extraDirectories: ['empty'] })
-const rebuildStore = TapeStore.open(rebuildFile)
-rebuildStore.rebuildIndex()
-if (!rebuildStore.list().some(item => item.name === 'empty' && item.type === 'directory') || !rebuildStore.list().some(item => item.name === 'gone' && item.deleted)) throw new Error('index rebuild lost directory or tombstone')
-rebuildStore.close(false)
-for (const [name, records] of Object.entries(cases)) for (const method of ['none', 'deflate', 'brotli']) for (const dedupe of [false, true]) for (const compactPaths of (name.startsWith('dataset') ? [false, true] : [true])) {
-  records.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0)
-  const file = path.join(out, `eval-${name}-${method}-${dedupe}${compactPaths ? '' : '-unpacked-paths'}.tape`)
-  if (fs.existsSync(file)) fs.unlinkSync(file)
-  const start = performance.now()
-  const written = TapeStore.bulkLoad(file, records, { compressionMethod: method, compressionLevel: 4, deduplicateBlocks: dedupe, compactPaths, maxTapeBytes: 5 * 1024 * 1024 })
-  const writeMs = performance.now() - start
-  const store = TapeStore.open(file, { readOnly: true })
-  const readStart = performance.now()
-  const actual = [...store.scan()]
-  const readMs = performance.now() - readStart
-  const expected = new Map(records.map(r => [r.path, Buffer.from(r.value)]))
-  if (actual.length !== records.length || actual.some(r => !expected.get(r.path)?.equals(r.data))) throw new Error('round trip failed: ' + file)
-  const verification = store.verify()
-  store.close(false)
-  if (!verification.repairable) throw new Error('verify failed: ' + JSON.stringify(verification))
-  results.push({ name, method, dedupe, compact_paths: compactPaths, input_bytes: records.reduce((n, r) => n + Buffer.byteLength(r.value), 0), tape_bytes: fs.statSync(file).size, write_ms: Math.round(writeMs), scan_ms: Math.round(readMs), saved_bytes: written.deduplicated_bytes })
-}
-// Damage one data cell in each stripe of group zero; 16 cells is the limit.
-const original = path.join(out, 'eval-repeated-none-true.tape')
-const source = fs.readFileSync(original)
-const rowBytes = 258
-const groups = (source.length - 2) / (rowBytes * 16)
-for (const count of [1, 16, 17]) {
-  const damaged = Buffer.from(source)
-  for (let i = 0; i < count; i++) {
-    const stripe = i % 16
-    const cell = i < 16 ? 0 : 1
-    const offset = 2 + stripe * groups * rowBytes + cell * 64
-    damaged[offset] ^= 1
-  }
-  const file = path.join(out, `damage-${count}.tape`)
-  fs.writeFileSync(file, damaged, { flag: 'w' })
-  let outcome
-  try {
-    const store = TapeStore.open(file, { readOnly: true })
-    const report = store.verify()
-    outcome = { repairable: report.repairable, error: report.error || null, damaged_cells: report.damaged_cells }
-    store.close(false)
-  } catch (error) { outcome = { repairable: false, error: error.message } }
-  if (outcome.repairable !== (count <= 16)) throw new Error(`unexpected damage result ${count}: ${JSON.stringify(outcome)}`)
-  results.push({ damage_cells: count, ...outcome })
-}
-for (const [kind, stripes, position, expected] of [
-  ['parity', 1, 128, true], ['metadata', 1, 192, true],
-  ['five_missing_rows', 5, -1, true], ['six_missing_rows', 6, -1, false]
-]) {
-  let damaged = Buffer.from(source)
-  for (let i = stripes - 1; i >= 0; i--) {
-    const offset = 2 + i * groups * rowBytes
-    if (position < 0) damaged = Buffer.concat([damaged.subarray(0, offset), damaged.subarray(offset + rowBytes)])
-    else damaged[offset + position] ^= 1
-  }
-  const file = path.join(out, `damage-${kind}.tape`)
-  fs.writeFileSync(file, damaged)
-  let repairable = false
-  let error = null
-  try {
-    const store = TapeStore.open(file, { readOnly: true })
-    const report = store.verify()
-    repairable = report.repairable
-    error = report.error || null
-    store.close(false)
-  } catch (e) { error = e.message }
-  if (repairable !== expected) throw new Error(`unexpected ${kind} result: ${error}`)
-  results.push({ damage: kind, repairable, error })
-}
-// Corrupt an index-only group beyond parity capacity, then rebuild from frames.
-const salvageFile = path.join(out, 'index-salvage.tape')
-if (fs.existsSync(salvageFile)) fs.unlinkSync(salvageFile)
-const salvageRecords = Array.from({ length: 1000 }, (_, i) => ({ path: `records/${String(i).padStart(4, '0')}.txt`, value: `record ${i}` }))
-TapeStore.bulkLoad(salvageFile, salvageRecords, { maxTapeBytes: 5 * 1024 * 1024 })
-const initial = TapeStore.open(salvageFile, { readOnly: true })
-const lastGroup = initial.info.groupCount - 1
-if (Math.ceil(initial.info.indexOffset / 1024) > lastGroup) throw new Error('salvage fixture lacks an index-only final group')
-const salvageGroups = initial.info.groupCount
-initial.close(false)
-const damagedIndex = fs.readFileSync(salvageFile)
-for (let i = 0; i < 17; i++) damagedIndex[2 + ((i % 16) * salvageGroups + lastGroup) * rowBytes + (i < 16 ? 0 : 64)] ^= 1
-fs.writeFileSync(salvageFile, damagedIndex)
-let failedNormally = false
-try { const s = TapeStore.open(salvageFile); s.close(false) } catch { failedNormally = true }
-if (!failedNormally) throw new Error('index damage was not detected')
-const salvage = TapeStore.open(salvageFile, { skipIndex: true })
-const rebuilt = salvage.rebuildIndex()
-if (rebuilt.records !== salvageRecords.length || !salvage.verify().repairable) throw new Error('index salvage failed')
-salvage.close(false)
-results.push({ damage: 'unrecoverable_index_only', rebuilt_records: rebuilt.records })
-fs.copyFileSync(path.join(out, datasetFiles.length ? 'eval-dataset1-brotli-true.tape' : 'eval-repeated-none-true.tape'), path.join(out, 'benchmark-sample-v7.tape'))
-fs.writeFileSync(path.join(out, 'evaluation.json'), JSON.stringify(results, null, 2) + '\n')
-console.log(JSON.stringify(results, null, 2))
+const exemplar = real[0] || repeated
+const sample = path.join(out, 'benchmark-sample-v8.tape')
+fs.copyFileSync(path.join(out, exemplar.name + '-adaptive-dictionary.tape'), sample)
+geometry(sample)
+const recovery = checkRecovery(path.join(out, 'unique-raw-payload.tape'), unique.records)
+recovery.push(checkIndexSalvage())
+const append = checkAppend(sample)
+const report = { format: 8, node: process.version, platform: process.platform, metric_specification: '../../quantify.md', benchmark_max_tape_bytes: maxBytes, elapsed_ms: rounded(performance.now() - started), sample: path.basename(sample), results, recovery, append }
+fs.writeFileSync(path.join(out, 'evaluation.json'), JSON.stringify(report, null, 2) + '\n')
+const headline = ['case', 'configuration', 'files', 'im', 'raw_files_per_s', 'virtual_files_per_s', 'read_speed_gain_pct', 'raw_4k_bytes', 'tape_4k_bytes', 'allocated_bytes_saved', 'allocation_saved_pct', 'raw_seek_p95_ms', 'tape_seek_p95_ms']
+const columns = [...new Set([...headline, ...Object.keys(results[0])])]
+const tsv = [columns.join('\t'), ...results.map(row => columns.map(column => row[column] ?? 'NA').join('\t'))].join('\n') + '\n'
+fs.writeFileSync(path.join(out, 'evaluation.tsv'), tsv)
+console.table(results.map(row => ({ case: row.case, mode: row.configuration, IM: row.im, raw_4k: row.raw_4k_bytes, tape_4k: row.tape_4k_bytes, raw_files_s: row.raw_files_per_s, tape_files_s: row.virtual_files_per_s })))
