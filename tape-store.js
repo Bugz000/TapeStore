@@ -30,15 +30,19 @@ const FRAME_BLOCK_REFERENCES = 0x80
 const FRAME_MAGIC = Buffer.from('TREC')
 const DICTIONARY_MAGIC = Buffer.from('TDIC')
 const PAGE_MAGIC = Buffer.from('TPAG')
+const DIRECTORY_PAGE_MAGIC = Buffer.from('TDPG')
 const FRAME_HEADER_BYTES = 44
 const PAGE_RECORD_HEADER_BYTES = 28
 const PAGE_COMPACT_RECORDS = 4
 const PAGE_BINARY_HEX = 8
 const PAGE_FULL_DIGEST = 16
+const PAGE_JSON_COLUMNS = 32
 const MAX_PAGE_BYTES = 64 * 1024
 const MAX_PAGE_RECORDS = 24
+const MAX_DIRECTORY_PAGE_RECORDS = 48
 const PAGE_CACHE_LIMIT = 8
 const PAGE_PREFETCH_LIMIT = 192
+const COMMON_CONTENT_TYPES = ['application/octet-stream', 'text/plain; charset=utf-8', 'application/json']
 const SMALL_TAPE_READ_LIMIT = 8 * 1024 * 1024
 const DEDUPE_BLOCK_BYTES = 128
 const DEFAULT_DEDUPE_INDEX_ENTRIES = 500000
@@ -320,10 +324,23 @@ function decodeFramePath(frame, headerBytes = FRAME_HEADER_BYTES) {
 	const start = headerBytes + idLength
 	const bytes = frame.subarray(start, start + pathLength)
 	if (!(frame[5] & 8)) return bytes.toString('utf8')
+	return decodeHexPath(bytes)
+}
+
+function decodeHexPath(bytes) {
 	if (bytes.length < 34) throw new Error('compact path is truncated')
 	const prefixLength = bytes.readUInt16BE(0)
 	if (prefixLength + 34 > bytes.length) throw new Error('compact path prefix is invalid')
 	return bytes.toString('utf8', 2, 2 + prefixLength) + bytes.subarray(2 + prefixLength, 34 + prefixLength).toString('hex') + bytes.toString('utf8', 34 + prefixLength)
+}
+
+function packHexPath(value) {
+	const hash = value.match(/^(.*\/)?([0-9a-f]{64})(\.[a-zA-Z0-9_-]+)?$/)
+	if (!hash) return null
+	const prefix = Buffer.from(hash[1] || '', 'utf8')
+	const length = Buffer.alloc(2)
+	length.writeUInt16BE(prefix.length)
+	return Buffer.concat([length, prefix, Buffer.from(hash[2], 'hex'), Buffer.from(hash[3] || '', 'utf8')])
 }
 
 function encodeRecord(record, sequence, compressionLevel = 9, compressionMethod = 'brotli', dedupeState = null) {
@@ -333,18 +350,11 @@ function encodeRecord(record, sequence, compressionLevel = 9, compressionMethod 
 	const contentType = Buffer.from(String(record.contentType || (Buffer.isBuffer(record.value) ? 'application/octet-stream' : typeof record.value === 'string' ? 'text/plain; charset=utf-8' : 'application/json')), 'utf8')
 	if (id.length > 65535 || virtualPath.length > 65535 || contentType.length > 65535) throw new Error('record metadata field is too long')
 	const idIsPath = id.equals(virtualPath)
-	const types = ['application/octet-stream', 'text/plain; charset=utf-8', 'application/json']
-	const typeCode = types.indexOf(contentType.toString('utf8')) + 1
+	const typeCode = COMMON_CONTENT_TYPES.indexOf(contentType.toString('utf8')) + 1
 	const storedId = idIsPath ? Buffer.alloc(0) : id
 	const storedType = typeCode ? Buffer.alloc(0) : contentType
-	const hashPath = (!dedupeState || dedupeState.compactPaths !== false) && virtualPath.toString('utf8').match(/^(.*\/)?([0-9a-f]{64})(\.[a-zA-Z0-9_-]+)?$/)
-	let storedPath = virtualPath
-	if (hashPath) {
-		const prefix = Buffer.from(hashPath[1] || '', 'utf8')
-		const prefixLength = Buffer.alloc(2)
-		prefixLength.writeUInt16BE(prefix.length)
-		storedPath = Buffer.concat([prefixLength, prefix, Buffer.from(hashPath[2], 'hex'), Buffer.from(hashPath[3] || '', 'utf8')])
-	}
+	const hashPath = dedupeState?.compactPaths === false ? null : packHexPath(virtualPath.toString('utf8'))
+	const storedPath = hashPath || virtualPath
 	const packed = compressRaw(data, compressionLevel, compressionMethod, dedupeState?.dictionary)
 	const metadataLength = storedId.length + storedPath.length + storedType.length
 	let stored = packed.stored
@@ -439,7 +449,7 @@ function decodeRecord(frame, manifestItem, readBlock, cacheBlock, dictionary, he
 	const virtualPath = decodeFramePath(frame, headerBytes)
 	if ((idIsPath && idLength) || (typeCode && contentTypeLength)) throw new Error('record metadata flags are inconsistent')
 	const id = idIsPath ? virtualPath : frame.toString('utf8', headerBytes, headerBytes + idLength)
-	const contentType = typeCode ? ['application/octet-stream', 'text/plain; charset=utf-8', 'application/json'][typeCode - 1] : frame.toString('utf8', headerBytes + idLength + pathLength, bodyStart)
+	const contentType = typeCode ? COMMON_CONTENT_TYPES[typeCode - 1] : frame.toString('utf8', headerBytes + idLength + pathLength, bodyStart)
 	let stored = frame.subarray(bodyStart)
 	if (usesBlockReferences) {
 		const chunks = []
@@ -489,6 +499,7 @@ function decodeRecord(frame, manifestItem, readBlock, cacheBlock, dictionary, he
 
 function frameLengthFromHeader(header, headerBytes = FRAME_HEADER_BYTES) {
 	const magic = header.subarray(0, 4)
+	if (magic.equals(DIRECTORY_PAGE_MAGIC)) return FRAME_HEADER_BYTES + header.readUIntBE(8, 3)
 	if (!magic.equals(FRAME_MAGIC) && !magic.equals(DICTIONARY_MAGIC) && !magic.equals(PAGE_MAGIC)) throw new Error('record frame header is damaged')
 	if (header.readUInt8(4) !== FRAME_FORMAT_VERSION) throw new Error('unsupported record frame version')
 	return headerBytes + header.readUInt16BE(14) + header.readUInt16BE(16) + header.readUInt16BE(18) + header.readUInt32BE(24)
@@ -554,7 +565,249 @@ function unpackQuotedHex(packed, length) {
 	return raw
 }
 
+function varUInt(value) {
+	const bytes = []
+	while (value >= 128) {
+		bytes.push(value % 128 | 128)
+		value = Math.floor(value / 128)
+	}
+	bytes.push(value)
+	return Buffer.from(bytes)
+}
+
+function pageReader(data) {
+	let position = 0
+	function number() {
+		let result = 0
+		for (let scale = 1; scale <= 2 ** 49 && position < data.length; scale *= 128) {
+			const byte = data[position++]
+			result += (byte & 127) * scale
+			if (byte < 128 && Number.isSafeInteger(result)) return result
+		}
+		throw new Error('invalid page directory integer')
+	}
+	function bytes(length) {
+		if (length > data.length - position) throw new Error('page directory extends past its payload')
+		const value = data.subarray(position, position + length)
+		position += length
+		return value
+	}
+	return { number, bytes, string: () => bytes(number()).toString('utf8'), offset: () => position }
+}
+
+function pagePathRun(records) {
+	const match = /^(.*?)(\d{1,15})(\.[A-Za-z0-9_.-]+)$/.exec(records[0].path)
+	if (!match) return null
+	const [, prefix, digits, suffix] = match
+	const first = Number(digits)
+	const width = digits.length
+	if (first + records.length > 10 ** width) return null
+	return records.every((record, i) => record.path === prefix + String(first + i).padStart(width, '0') + suffix) ? { prefix, suffix, first, width } : null
+}
+
+function buildPageDirectory(records, compactPaths) {
+	const directory = []
+	const number = value => directory.push(varUInt(value))
+	const literal = value => {
+		const data = typeof value === 'string' ? Buffer.from(value) : value
+		number(data.length)
+		directory.push(data)
+	}
+	const media = type => {
+		const code = COMMON_CONTENT_TYPES.indexOf(type) + 1
+		number(code)
+		if (!code) literal(type)
+	}
+	const first = records[0]
+	const run = pagePathRun(records)
+	number(records.length)
+	number(first.sequence)
+	media(first.contentType)
+	number(run ? 1 : 0)
+	if (run) {
+		literal(run.prefix)
+		literal(run.suffix)
+		number(run.first)
+		number(run.width)
+	}
+	let sequence = first.sequence
+	let previous = Buffer.alloc(0)
+	for (const record of records) {
+		const compactPath = !run && compactPaths && packHexPath(record.path)
+		const hasId = record.id !== record.path
+		const otherType = record.contentType !== first.contentType
+		const override = record.sequence !== sequence
+		number((hasId ? 1 : 0) | (otherType ? 2 : 0) | (override ? 4 : 0) | (compactPath ? 8 : 0))
+		if (!run) {
+			const path = compactPath || Buffer.from(record.path)
+			let prefix = 0
+			while (prefix < path.length && prefix < previous.length && path[prefix] === previous[prefix]) prefix++
+			number(prefix)
+			literal(path.subarray(prefix))
+			previous = path
+		}
+		if (hasId) literal(record.id)
+		if (otherType) media(record.contentType)
+		if (override) number(record.sequence)
+		number(record.data.length)
+		sequence = record.sequence + 1
+	}
+	return Buffer.concat(directory)
+}
+
+function openPageDirectory(raw) {
+	const reader = pageReader(raw)
+	const count = reader.number()
+	if (count < 2 || count >= 128) throw new Error('invalid page directory count')
+	let sequence = reader.number()
+	const media = () => {
+		const code = reader.number()
+		if (code > COMMON_CONTENT_TYPES.length) throw new Error('invalid page content type')
+		return code ? COMMON_CONTENT_TYPES[code - 1] : reader.string()
+	}
+	const defaultType = media()
+	const pathMode = reader.number()
+	if (pathMode > 1) throw new Error('invalid page path mode')
+	const run = pathMode ? { prefix: reader.string(), suffix: reader.string(), first: reader.number(), width: reader.number() } : null
+	if (run && (run.width < 1 || run.width > 15 || run.first + count > 10 ** run.width)) throw new Error('invalid page path run')
+	const records = []
+	let previous = Buffer.alloc(0)
+	for (let i = 0; i < count; i++) {
+		const flags = reader.number()
+		if (flags > 15 || (run && flags & 8)) throw new Error('invalid page record flags')
+		let path
+		if (run) path = run.prefix + String(run.first + i).padStart(run.width, '0') + run.suffix
+		else {
+			const prefix = reader.number()
+			if (prefix > previous.length) throw new Error('invalid page path prefix')
+			previous = Buffer.concat([previous.subarray(0, prefix), reader.bytes(reader.number())])
+			path = flags & 8 ? decodeHexPath(previous) : previous.toString('utf8')
+		}
+		const id = flags & 1 ? reader.string() : path
+		const contentType = flags & 2 ? media() : defaultType
+		if (flags & 4) sequence = reader.number()
+		const rawLength = reader.number()
+		if (rawLength < 1 || rawLength > 4096 || !Number.isSafeInteger(sequence)) throw new Error('invalid page record length or sequence')
+		records.push({ path, id, contentType, sequence: sequence++, rawLength, kind: 'record' })
+	}
+	let offset = reader.offset()
+	const directoryBytes = offset
+	const byOffset = new Map()
+	for (const record of records) {
+		if (offset + record.rawLength > raw.length) throw new Error('page record extends beyond its payload')
+		record.offset = offset
+		record.view = raw.subarray(offset, offset + record.rawLength)
+		byOffset.set(offset, record)
+		offset += record.rawLength
+	}
+	if (offset !== raw.length) throw new Error('extra bytes after page payloads')
+	return { records, byOffset, directoryBytes }
+}
+
+function packJsonColumns(directory, records, rawLength) {
+	if (records.length < 4 || records.some(record => record.data[0] !== 123)) return null
+	const items = []
+	let keys
+	for (const { data } of records) {
+		const text = data.toString('utf8')
+		let item
+		try { item = JSON.parse(text) } catch { return null }
+		if (!item || Array.isArray(item) || JSON.stringify(item) !== text) return null
+		const current = Object.keys(item)
+		if (!keys) {
+			if (!current.length || current.length > 64) return null
+			keys = current
+		} else if (current.length !== keys.length || current.some((key, i) => key !== keys[i])) return null
+		items.push(item)
+	}
+	const binary = []
+	const columns = keys.map(key => {
+		const values = items.map(item => item[key])
+		const first = values[0]
+		const firstLiteral = JSON.stringify(first)
+		if (values.every(item => item === first || (item && typeof item === 'object' && JSON.stringify(item) === firstLiteral))) return [1, first]
+		if (values.every(Number.isSafeInteger)) {
+			const step = values[1] - first
+			if (Number.isSafeInteger(step) && values.every((value, i) => value === first + i * step)) return [2, first, step]
+		}
+		if (values.every(value => typeof value === 'string' && value.length >= 32 && value.length % 2 === 0 && /^[0-9a-f]+$/.test(value))) {
+			const lengths = values.map(value => value.length / 2)
+			for (const value of values) binary.push(Buffer.from(value, 'hex'))
+			return [3, lengths]
+		}
+		return [0, values]
+	})
+	const schema = Buffer.from(JSON.stringify([keys, columns]))
+	const length = 4 + directory.length + schema.length + binary.reduce((sum, item) => sum + item.length, 0)
+	if (length >= rawLength || schema.length > 65535 || directory.length > 65535) return null
+	const header = Buffer.alloc(4)
+	header.writeUInt16BE(directory.length, 0)
+	header.writeUInt16BE(schema.length, 2)
+	return Buffer.concat([header, directory, schema, ...binary], length)
+}
+
+function unpackJsonColumns(packed, length) {
+	if (packed.length < 5) throw new Error('invalid JSON column header')
+	const dirBytes = packed.readUInt16BE(0)
+	const schemaBytes = packed.readUInt16BE(2)
+	const end = 4 + dirBytes + schemaBytes
+	const count = packed[4]
+	if (!dirBytes || !schemaBytes || dirBytes > length || end > packed.length || count < 4 || count >= 128) throw new Error('invalid JSON column bounds')
+	const [keys, columns] = JSON.parse(packed.toString('utf8', 4 + dirBytes, end))
+	if (!Array.isArray(keys) || !Array.isArray(columns) || !keys.length || keys.length > 64 || keys.length !== columns.length ||
+		keys.some(key => typeof key !== 'string') || new Set(keys).size !== keys.length) throw new Error('invalid JSON column schema')
+	let cursor = end
+	const rows = Array(count).fill('{')
+	for (const [i, column] of columns.entries()) {
+		if (!Array.isArray(column) || !Number.isInteger(column[0])) throw new Error('invalid JSON column')
+		const [kind, a, b] = column
+		let values
+		if (kind === 0 && Array.isArray(a) && a.length === count) values = a.map(value => JSON.stringify(value))
+		else if (kind === 1 && column.length === 2) values = Array(count).fill(JSON.stringify(a))
+		else if (kind === 2 && Number.isSafeInteger(a) && Number.isSafeInteger(b)) {
+			values = Array.from({ length: count }, (_, j) => a + j * b)
+			if (values.some(value => !Number.isSafeInteger(value))) throw new Error('invalid JSON numeric run')
+		} else if (kind === 3 && Array.isArray(a) && a.length === count) {
+			values = a.map(bytes => {
+				if (!Number.isInteger(bytes) || bytes < 16 || cursor + bytes > packed.length) throw new Error('invalid JSON hex column')
+				const value = packed.toString('hex', cursor, cursor + bytes)
+				cursor += bytes
+				return '"' + value + '"'
+			})
+		} else throw new Error('invalid JSON column encoding')
+		const key = (i ? ',' : '') + JSON.stringify(keys[i]) + ':'
+		for (let j = 0; j < count; j++) rows[j] += key + values[j]
+	}
+	const raw = Buffer.allocUnsafe(length)
+	packed.copy(raw, 0, 4, 4 + dirBytes)
+	let written = dirBytes
+	for (const row of rows) {
+		const record = Buffer.from(row + '}')
+		if (record.length > length - written) throw new Error('JSON columns exceed page length')
+		record.copy(raw, written)
+		written += record.length
+	}
+	if (written !== length || cursor !== packed.length) throw new Error('JSON column lengths do not match page')
+	return raw
+}
+
+function decodeDirectoryPage(frame) {
+	if (frameLengthFromHeader(frame) !== frame.length) throw new Error('invalid directory page length')
+	const mode = frame[4]
+	const codec = mode & 3
+	const length = frame.readUIntBE(5, 3)
+	if (frame[11] || (mode & ~43) || (codec !== 1 && codec !== 2) || !length || length > MAX_PAGE_BYTES ||
+		(mode & PAGE_BINARY_HEX && mode & PAGE_JSON_COLUMNS)) throw new Error('invalid directory page dimensions')
+	const payload = frame.subarray(FRAME_HEADER_BYTES)
+	const options = { maxOutputLength: length }
+	const inflated = codec === 1 ? zlib.inflateRawSync(payload, options) : zlib.brotliDecompressSync(payload, options)
+	const raw = mode & PAGE_BINARY_HEX ? unpackQuotedHex(inflated, length) : mode & PAGE_JSON_COLUMNS ? unpackJsonColumns(inflated, length) : inflated
+	if (raw.length !== length || !crypto.createHash('sha256').update(raw).digest().equals(frame.subarray(12, 44))) throw new Error('directory page checksum failed')
+	return { raw, ...openPageDirectory(raw) }
+}
+
 function decodePage(frame) {
+	if (frame.subarray(0, 4).equals(DIRECTORY_PAGE_MAGIC)) return decodeDirectoryPage(frame)
 	if (!frame.subarray(0, 4).equals(PAGE_MAGIC) || frame[4] !== FRAME_FORMAT_VERSION || frameLengthFromHeader(frame) !== frame.length) throw new Error('invalid packed page')
 	const length = frame.readUInt32BE(20)
 	const mode = frame[5]
@@ -838,10 +1091,13 @@ class TapeStore {
 		}
 		const dedupe = { map: new Map(), maxEntries: maxDedupeEntries, maxRecordBytes: maxDedupeRecordBytes, maxBackrefBytes, compactPaths: options.compactPaths !== false, frameOffset: 0, skippedLargeRecords: 0 }
 		const pagePacking = options.pagePacking !== false && options.compressionMethod !== 'none'
-		const pageRecordLimit = Math.max(2, Math.min(MAX_PAGE_RECORDS, Math.floor(Number(options.pageRecords) || MAX_PAGE_RECORDS)))
+		const directoryPages = options.pageDirectory !== false && options.compactPageRecords !== false
+		const maxPageRecords = directoryPages ? MAX_DIRECTORY_PAGE_RECORDS : MAX_PAGE_RECORDS
+		const pageRecordLimit = Math.max(2, Math.min(maxPageRecords, Math.floor(Number(options.pageRecords) || MAX_PAGE_RECORDS)))
 		return { absolute, sourceSpool, sourceFd, options, entries: [], frameOffset: 0, sequence: 0, rawBytes: 0, recordCount: 0, previousPath: null,
 			dedupe, frameMetadataBytes: 0, standaloneMetadataBytes: 0, dictionaryBytes: 0, staging: pagePacking ? null : [],
-			pagePacking, pageRecordLimit, page: [], pageBytes: 0, pagesWritten: 0, pageRawBytes: 0, pagePackedBytes: 0,
+			pagePacking, directoryPages, pageRecordLimit, page: [], pageBytes: 0, pagesWritten: 0, pageRawBytes: 0, pagePackedBytes: 0,
+			directoryPagesWritten: 0, jsonColumnPages: 0,
 			dedupeBlocksSeen: 0, deduplicatedBlocks: 0, deduplicatedBytes: 0 }
 	}
 
@@ -869,6 +1125,7 @@ class TapeStore {
 		context.pageBytes = 0
 		const fallback = () => { for (const item of items) TapeStore._appendWriterRecord(context, item) }
 		if (items.length < 2) return fallback()
+		if (context.directoryPages && TapeStore._flushDirectoryPage(context, items)) return
 		let sequence = context.sequence
 		const records = items.map(item => encodeRecord(item, item.sequence ?? sequence++, 0, 'none', { maxEntries: 0, compactPaths: context.options.compactPaths }))
 		if (records.some(record => record.frame.length > (context.options.maxRecordBytes || 256 * 1024 * 1024))) return fallback()
@@ -921,6 +1178,76 @@ class TapeStore {
 		context.pagesWritten++
 		context.pageRawBytes += rawLength
 		context.pagePackedBytes += frameLength
+	}
+
+	static _flushDirectoryPage(context, items) {
+		let sequence = context.sequence
+		const records = items.map(item => ({
+			path: safeVirtualPath(item.path).toWellFormed(), id: String(item.id ?? item.path).toWellFormed(), sequence: Number(item.sequence ?? sequence++),
+			contentType: String(item.contentType || COMMON_CONTENT_TYPES[Buffer.isBuffer(item.value) ? 0 : 1]).toWellFormed(),
+			data: Buffer.isBuffer(item.value) ? item.value : Buffer.from(item.value)
+		}))
+		if (records.some(record => !Number.isSafeInteger(record.sequence) || record.sequence < 0 ||
+			[record.path, record.id, record.contentType].some(value => Buffer.byteLength(value) > 65535) ||
+			record.data.length + FRAME_HEADER_BYTES + Buffer.byteLength(record.path + record.id + record.contentType) > (context.options.maxRecordBytes || 256 * 1024 * 1024))) return false
+		if (context.dedupe.maxEntries) {
+			const seen = new Map()
+			let unique = 0
+			for (const { data } of records) {
+				const key = crc32(data)
+				const candidates = seen.get(key) || []
+				if (candidates.some(prior => prior.equals(data))) continue
+				candidates.push(data)
+				seen.set(key, candidates)
+				unique++
+			}
+			if (unique < records.length * 0.75) return false
+		}
+		const directory = buildPageDirectory(records, context.options.compactPaths !== false)
+		const rawLength = directory.length + records.reduce((sum, { data }) => sum + data.length, 0)
+		if (rawLength > MAX_PAGE_BYTES) return false
+		const raw = Buffer.concat([directory, ...records.map(record => record.data)], rawLength)
+		const level = context.options.compressionLevel ?? 4
+		const method = context.options.compressionMethod || 'brotli'
+		const compress = bytes => compressRaw(bytes, level, method)
+		let packed = compress(raw)
+		let flags = 0
+		function consider(bytes, flag) {
+			if (!bytes) return
+			const candidate = compress(bytes)
+			if (candidate.codec && candidate.stored.length < packed.stored.length) {
+				packed = candidate
+				flags = flag
+			}
+		}
+		if (context.options.binaryHexPages !== false) consider(packQuotedHex(raw), PAGE_BINARY_HEX)
+		if (context.options.jsonColumnPages !== false) consider(packJsonColumns(directory, records, rawLength), PAGE_JSON_COLUMNS)
+		const frameLength = FRAME_HEADER_BYTES + packed.stored.length
+		if (!packed.codec || frameLength > rawLength * 0.85) return false
+		const header = Buffer.alloc(FRAME_HEADER_BYTES)
+		DIRECTORY_PAGE_MAGIC.copy(header)
+		header[4] = flags | packed.codec
+		header.writeUIntBE(rawLength, 5, 3)
+		header.writeUIntBE(packed.stored.length, 8, 3)
+		crypto.createHash('sha256').update(raw).digest().copy(header, 12)
+		writeAll(context.sourceFd, header, null)
+		writeAll(context.sourceFd, packed.stored, null)
+		let pageOffset = directory.length
+		for (const { path, id, sequence, data } of records) {
+			TapeStore._checkRecordOrder(context, path)
+			context.entries.push({ kind: 'record', path, id, sequence, frameOffset: context.frameOffset, frameLength, pageOffset, pageLength: data.length })
+			pageOffset += data.length
+			TapeStore._countRecord(context, { rawLength: data.length, blocksSeen: Math.ceil(data.length / DEDUPE_BLOCK_BYTES), deduplicatedBlocks: 0, deduplicatedBytes: 0 })
+		}
+		context.sequence = sequence
+		context.frameOffset += frameLength
+		context.frameMetadataBytes += directory.length
+		context.pagesWritten++
+		context.directoryPagesWritten++
+		context.jsonColumnPages += Number(flags === PAGE_JSON_COLUMNS)
+		context.pageRawBytes += rawLength
+		context.pagePackedBytes += frameLength
+		return true
 	}
 
 	static _flushTraining(context) {
@@ -1085,7 +1412,8 @@ class TapeStore {
 				packed_payload_bytes: indexOffset - context.standaloneMetadataBytes - context.dictionaryBytes - context.pagesWritten * FRAME_HEADER_BYTES,
 				row_encoding: layout.encoding, row_bytes: rowBytes,
 				index_layout: indexMarker === 'IDXI' ? 'implicit' : 'classic',
-				pages: context.pagesWritten, page_raw_bytes: context.pageRawBytes, page_packed_bytes: context.pagePackedBytes,
+				pages: context.pagesWritten, directory_pages: context.directoryPagesWritten, json_column_pages: context.jsonColumnPages,
+				page_raw_bytes: context.pageRawBytes, page_packed_bytes: context.pagePackedBytes,
 				redundancy: redundant ? 'reed-solomon' : 'none', parity_bytes: redundant ? groupCount * PARITY_SHARDS * TAPE_SYMBOL_BYTES : 0, format_version: TAPE_FORMAT_VERSION,
 				dedupe_blocks_seen: context.dedupeBlocksSeen, deduplicated_blocks: context.deduplicatedBlocks,
 				deduplicated_bytes: context.deduplicatedBytes, dedupe_index_entries: context.dedupe.map.size,
@@ -1473,6 +1801,8 @@ class TapeStore {
 				if (frame.subarray(0, 4).equals(DICTIONARY_MAGIC)) {
 					if (offset !== 0) throw new Error('unexpected compression dictionary frame')
 					this._decodeDictionary(frame)
+				} else if (frame.subarray(0, 4).equals(DIRECTORY_PAGE_MAGIC)) {
+					for (const record of decodeDirectoryPage(frame).records) yield { record, offset, length, pageOffset: record.offset }
 				} else if (frame.subarray(0, 4).equals(PAGE_MAGIC)) {
 					const { raw: page, headerBytes } = decodePage(frame)
 					for (let pageOffset = 0; pageOffset < page.length;) {
@@ -1630,7 +1960,8 @@ class TapeStore {
 		if (!meta || meta.kind !== 'record') return null
 		if (this.segments) return this.segments[meta.segment].get(key)
 		if (meta.pageOffset !== undefined) {
-			const { frame, headerBytes } = this._getPageFrame(meta)
+			const { frame, headerBytes, record } = this._getPageFrame(meta)
+			if (record) return this._readDirectoryRecord(record, meta)
 			return this._decodeFrame(frame, meta, headerBytes)
 		}
 		const frame = this._readRange(meta.frameOffset, meta.frameLength)
@@ -1643,6 +1974,11 @@ class TapeStore {
 		else page = this._readPage(meta.frameOffset, meta.frameLength)
 		this.pageCache.set(meta.frameOffset, page)
 		if (this.pageCache.size > this.pageCacheLimit) this.pageCache.delete(this.pageCache.keys().next().value)
+		if (page.byOffset) {
+			const record = page.byOffset.get(meta.pageOffset)
+			if (!record || record.rawLength !== meta.pageLength) throw new Error('record range is outside its directory page')
+			return { record }
+		}
 		const { raw, headerBytes } = page
 		if (!Number.isSafeInteger(meta.pageOffset) || !Number.isSafeInteger(meta.pageLength) || meta.pageOffset < 0 ||
 			meta.pageLength < headerBytes || meta.pageOffset + meta.pageLength > raw.length) throw new Error('record range is outside its packed page')
@@ -1737,13 +2073,13 @@ class TapeStore {
 		const prefix = options.prefix ? safeVirtualPath(options.prefix).replace(/\/?$/, '/') : ''
 		const after = prefix + String(options.after || '')
 		for (const item of this._scanFrames()) {
-			const { frame, headerBytes } = item
-			if (frame[5] & 4) continue
-			const key = decodeFramePath(frame, headerBytes)
+			const { frame, record, headerBytes } = item
+			if (!record && frame[5] & 4) continue
+			const key = record?.path ?? decodeFramePath(frame, headerBytes)
 			if (key <= after || (prefix && !key.startsWith(prefix))) continue
 			const meta = this._find(key)
 			if (!meta || meta.kind !== 'record' || !this._matchesFrame(meta, item)) throw new Error('record metadata disagrees with tape index')
-			yield this._decodeFrame(frame, meta, headerBytes)
+			yield record ? this._readDirectoryRecord(record, meta) : this._decodeFrame(frame, meta, headerBytes)
 		}
 	}
 
@@ -1790,11 +2126,11 @@ class TapeStore {
 			this.windows.clear()
 			let frames = 0
 			for (const item of this._scanFrames(report, options)) {
-				const { frame, headerBytes } = item
-				const key = decodeFramePath(frame, headerBytes) + ((frame[5] & 4) && frame.readUInt32BE(20) === 1 ? '/' : '')
+				const { frame, record, headerBytes } = item
+				const key = record?.path ?? decodeFramePath(frame, headerBytes) + ((frame[5] & 4) && frame.readUInt32BE(20) === 1 ? '/' : '')
 				const meta = this._find(key)
 				if (!meta || !this._matchesFrame(meta, item)) throw new Error('record frame disagrees with tape index')
-				const decoded = this._decodeFrame(frame, { ...meta, path: key.replace(/\/$/, '') }, headerBytes)
+				const decoded = record ? this._checkDirectoryRecord(record, meta) : this._decodeFrame(frame, { ...meta, path: key.replace(/\/$/, '') }, headerBytes)
 				if (decoded.kind !== meta.kind) throw new Error('record kind disagrees with tape index')
 				if (decoded.kind === 'record') report.verified_records++
 				frames++
@@ -1810,9 +2146,21 @@ class TapeStore {
 			physical_byte_delta: this.end - this.start - this.rows.length * this.rowLayout.bytes, ...report, repairable: !report.error }
 	}
 
-	_matchesFrame(meta, { offset, length, pageOffset, frame }) {
+	_matchesFrame(meta, { offset, length, pageOffset, frame, record }) {
 		return meta.frameOffset === offset && meta.frameLength === length && meta.pageOffset === pageOffset &&
-			(pageOffset === undefined || meta.pageLength === frame.length)
+			(pageOffset === undefined || meta.pageLength === (record?.rawLength ?? frame.length))
+	}
+
+	_checkDirectoryRecord(record, meta) {
+		if (meta && (meta.path !== record.path || meta.id !== record.id || meta.sequence !== record.sequence)) throw new Error('page record disagrees with tape index')
+		return record
+	}
+
+	_readDirectoryRecord(record, meta) {
+		this._checkDirectoryRecord(record, meta)
+		const { id, path, contentType, sequence, rawLength, kind, view } = record
+		const payloadSha256 = record.payloadSha256 ??= sha256(view)
+		return { id, path, contentType, sequence, rawLength, kind, payloadSha256, data: Buffer.from(view) }
 	}
 
 	_decodeFrame(frame, meta, headerBytes = FRAME_HEADER_BYTES) {
@@ -1830,8 +2178,8 @@ class TapeStore {
 		const records = new Map()
 		const directories = new Set()
 		for (const part of this.segments || [this]) {
-			for (const { frame, offset, pageOffset, headerBytes } of part._scanFrames()) {
-				const { data, ...decoded } = part._decodeFrame(frame, { frameOffset: offset, pageOffset }, headerBytes)
+			for (const { frame, record, offset, pageOffset, headerBytes } of part._scanFrames()) {
+				const { data, ...decoded } = record ? part._readDirectoryRecord(record) : part._decodeFrame(frame, { frameOffset: offset, pageOffset }, headerBytes)
 				if (decoded.kind === 'directory') directories.add(decoded.path)
 				else records.set(decoded.path, { ...decoded, value: data })
 			}
