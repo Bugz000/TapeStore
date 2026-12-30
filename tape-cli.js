@@ -1,53 +1,142 @@
 'use strict'
 
+const fs = require('node:fs')
+const path = require('node:path')
 const { TapeStore } = require('./tape-store')
 
-function usage() {
-	throw new Error('usage: node tape-cli.js <ls|stat|get|verify|maintain|rebuild-index> <tape> [virtual-path]')
+const HELP = `Usage: node tape-cli.js <command> <tape> [arguments]
+
+  create <tape>                         Create an empty tape
+  pack <tape> <directory>                Archive a directory
+  ls <tape> [directory] [after]          List up to 1,000 entries
+  stat <tape> <path>                     Show indexed metadata
+  info <tape>                            Show tape and segment counts
+  get <tape> <path>                      Write a file to standard output
+  extract <tape> <directory>             Extract the current view
+  put <tape> <virtual-path> <source>     Add or replace one file
+  append <tape> <source> [...]            Add files by basename in one transaction
+  rm <tape> <path> [...]                 Append deletion markers
+  mv <tape> <old-path> <new-path>         Move a file in one transaction
+  verify <tape>                          Check rows, parity, index and content
+  rebuild-index <tape>                   Reconstruct indexes from frames
+  repair <tape>                          Rewrite recoverable rows and keep a backup
+  compact <tape>                         Repack live files and keep a backup
+  preview <tape> [rows]                  Print the first Braille rows
+
+A damaged but readable tape is reported as repairable. Verification exits
+with status 2 when recovery fails.`
+
+function json(value) { console.log(JSON.stringify(value, null, 2)) }
+
+function requireArgs(args, count) {
+	if (args.length < count) throw new Error('missing arguments; run with --help')
 }
 
-const command = process.argv[2]
-const file = process.argv[3]
-if (!command || !file) usage()
-
-let store
-try {
-	const readOnly = ['ls', 'stat', 'get', 'verify'].includes(command)
-	if (command === 'rebuild-index') {
-		try { store = TapeStore.open(file, { readOnly }) }
-		catch { store = TapeStore.open(file, { readOnly, skipIndex: true }) }
-	} else store = TapeStore.open(file, { readOnly })
-	if (command === 'ls') {
-		const directory = process.argv[4] || ''
-		const after = process.argv[5] || ''
-		for (const item of store.list(directory, { after, limit: 1000 })) {
-			const state = item.deleted ? ' [zeroed]' : ''
-			process.stdout.write((item.type === 'directory' ? 'DIR  ' : 'FILE ') + item.name + state + '\n')
-		}
-	} else if (command === 'stat') {
-		const virtualPath = process.argv[4]
-		if (!virtualPath) usage()
-		const item = store.index.find(store.rootOffset, virtualPath.replace(/\\/g, '/'))
-		if (!item) { process.exitCode = 2; throw new Error('path not found') }
-		process.stdout.write(JSON.stringify({ path: virtualPath, ...item }, null, 2) + '\n')
-	} else if (command === 'get') {
-		const virtualPath = process.argv[4]
-		if (!virtualPath) usage()
-		const record = store.get(virtualPath)
-		if (!record) { process.exitCode = 2; throw new Error('path not found or deleted') }
-		process.stdout.write(record.data)
-	} else if (command === 'verify') {
-		process.stdout.write(JSON.stringify(store.verify({ progressEvery: 10000, progress: function (item) { process.stderr.write(JSON.stringify(item) + '\n') } }), null, 2) + '\n')
-	} else if (command === 'maintain') {
-		process.stdout.write(JSON.stringify(store.maintain({ progress: function (item) { process.stderr.write(JSON.stringify(item) + '\n') } }), null, 2) + '\n')
-	} else if (command === 'rebuild-index') {
-		process.stdout.write(JSON.stringify(store.rebuildIndex(), null, 2) + '\n')
-	} else usage()
-} catch (error) {
-	console.error(error.message)
-	process.exitCode = process.exitCode || 1
-} finally {
-	if (store) {
-		try { store.close(false) } catch {}
+async function run([command, file, ...args]) {
+	if (!command || command === '--help' || command === '-h') { console.log(HELP); return }
+	if (!file) throw new Error('missing tape path; run with --help')
+	if (command === 'create') { json(TapeStore.bulkLoad(file, [])); return }
+	if (command === 'pack') { requireArgs(args, 1); json(await TapeStore.ingestDirectory(args[0], file)); return }
+	if (command === 'preview') {
+		const count = Number(args[0] ?? 6)
+		if (!Number.isInteger(count) || count < 1 || count > 200) throw new Error('preview row count must be between 1 and 200')
+		const fd = fs.openSync(file, 'r')
+		try {
+			const data = Buffer.alloc(385 * count)
+			process.stdout.write(data.subarray(0, fs.readSync(fd, data, 0, data.length, 0)))
+		} finally { fs.closeSync(fd) }
+		return
 	}
+	const readOnly = ['ls', 'stat', 'get', 'info', 'extract', 'verify'].includes(command)
+	let store
+	try {
+		try { store = TapeStore.open(file, { readOnly }) }
+		catch (error) {
+			if (!['rebuild-index', 'repair'].includes(command)) {
+				if (command === 'verify') process.exitCode = 2
+				throw error
+			}
+			store = TapeStore.open(file, { skipIndex: true })
+		}
+		switch (command) {
+			case 'ls':
+				for (const item of store.list(args[0] || '', { after: args[1], limit: 1000 }))
+					console.log((item.type === 'directory' ? 'DIR  ' : 'FILE ') + item.name + (item.deleted ? ' [deleted]' : ''))
+				break
+			case 'stat': {
+				requireArgs(args, 1)
+				const item = store.stat(args[0])
+				if (!item) throw new Error('path not found')
+				json(item)
+				break
+			}
+			case 'info':
+				json(store.describe())
+				break
+			case 'get': {
+				requireArgs(args, 1)
+				const record = store.get(args[0])
+				if (!record) throw new Error('path not found or deleted')
+				process.stdout.write(record.data)
+				break
+			}
+			case 'extract':
+				requireArgs(args, 1)
+				json(store.extractToDirectory(args[0]))
+				break
+			case 'put':
+				requireArgs(args, 2)
+				store.add({ path: args[0], value: fs.readFileSync(args[1]) })
+				json(store.commit())
+				break
+			case 'append': {
+				requireArgs(args, 1)
+				const names = new Set()
+				for (const source of args) {
+					const name = path.basename(source)
+					if (names.has(name)) throw new Error('duplicate destination ' + name)
+					names.add(name)
+					store.add({ path: name, value: fs.readFileSync(source) })
+				}
+				json(store.commit())
+				break
+			}
+			case 'rm':
+				requireArgs(args, 1)
+				for (const name of args) store.delete(name)
+				json(store.commit())
+				break
+			case 'mv': {
+				requireArgs(args, 2)
+				const record = store.get(args[0])
+				if (!record) throw new Error('source path not found')
+				if (record.path === args[1].replace(/\\/g, '/')) break
+				if (store.get(args[1])) throw new Error('destination already exists')
+				store.delete(record.path, record.id)
+				store.add({ path: args[1], value: record.data, contentType: record.contentType, id: record.id === record.path ? undefined : record.id })
+				json(store.commit())
+				break
+			}
+			case 'verify': {
+				const result = store.verify()
+				json(result)
+				if (!result.repairable) process.exitCode = 2
+				break
+			}
+			case 'repair':
+			case 'rebuild-index':
+				json(store.rebuildIndex())
+				break
+			case 'compact':
+			case 'maintain':
+				json(store.maintain())
+				break
+			default: throw new Error('unknown command ' + command)
+		}
+	} finally { store?.close(false) }
 }
+
+run(process.argv.slice(2)).catch(error => {
+	console.error(error.message)
+	process.exitCode ||= 1
+})

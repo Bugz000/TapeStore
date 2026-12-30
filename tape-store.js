@@ -46,24 +46,15 @@ function brailleByte(row, index) {
 
 function sha256(value) { return crypto.createHash('sha256').update(value).digest('hex') }
 
-function crc32(value) {
-	let crc = 0xffffffff
-	for (const byte of value) {
-		crc ^= byte
-		for (let bit = 0; bit < 8; bit++) crc = crc & 1 ? (crc >>> 1) ^ 0xedb88320 : crc >>> 1
-	}
-	return (crc ^ 0xffffffff) >>> 0
-}
+const crcTable = Uint32Array.from({ length: 256 }, (_, value) => {
+	for (let bit = 0; bit < 8; bit++) value = value & 1 ? (value >>> 1) ^ 0xedb88320 : value >>> 1
+	return value
+})
 
-function brailleEnc(bytes) {
-	let output = ''
-	for (let offset = 0; offset < bytes.length; offset += 8192) {
-		const end = Math.min(bytes.length, offset + 8192)
-		const codes = new Array(end - offset)
-		for (let index = offset; index < end; index++) codes[index - offset] = String.fromCharCode(0x2800 + bytes[index])
-		output += codes.join('')
-	}
-	return output
+const crc32 = zlib.crc32 || function (value) {
+	let crc = 0xffffffff
+	for (const byte of value) crc = (crc >>> 8) ^ crcTable[(crc ^ byte) & 255]
+	return (crc ^ 0xffffffff) >>> 0
 }
 
 const gfExp = new Uint8Array(510)
@@ -511,7 +502,8 @@ class TapeStore {
 		this.rows = null
 		this.segments = null
 		this.groupCache = new Map()
-		this.window = null
+		this.windows = new Map()
+		this.windowCacheCount = Math.max(1, Math.min(64, Math.floor(Number(options.windowCacheCount) || 8)))
 		this.dictionary = null
 		this.start = undefined
 		this.end = undefined
@@ -536,9 +528,9 @@ class TapeStore {
 		meta.writeUInt32BE(group, 3)
 		meta.writeUIntBE(sourceLength, 7, 5)
 		meta.writeUInt32BE(sourceLength - indexOffset, 12)
-		crypto.createHash('sha256').update(firstData).digest().copy(meta, 16, 0, 4)
-		crypto.createHash('sha256').update(secondData).digest().copy(meta, 20, 0, 4)
-		crypto.createHash('sha256').update(parity).digest().copy(meta, 24, 0, 4)
+		meta.writeUInt32BE(crc32(firstData), 16)
+		meta.writeUInt32BE(crc32(secondData), 20)
+		meta.writeUInt32BE(crc32(parity), 24)
 		meta.writeUInt32BE(crc32(meta.subarray(0, 28)), 28)
 		return meta
 	}
@@ -562,7 +554,7 @@ class TapeStore {
 		if (group >= groupCount || indexLength < 44 || indexOffset < 0) return null
 		return {
 			archiveId, group, rowPosition, groupCount, sourceLength, indexOffset, rowSequence: rowSequence(group, rowPosition, groupCount),
-			cellHashes: [metadata.subarray(16, 20), metadata.subarray(20, 24), metadata.subarray(24, 28)],
+			cellHashes: [metadata.readUInt32BE(16), metadata.readUInt32BE(20), metadata.readUInt32BE(24)],
 			fileOffset,
 		}
 	}
@@ -574,26 +566,32 @@ class TapeStore {
 			if (value < 0) return null
 			output[index] = value
 		}
-		const hash = crypto.createHash('sha256').update(output).digest()
-		return hash.subarray(0, expectedHash.length).equals(expectedHash) ? output : null
+		return crc32(output) === expectedHash ? output : null
 	}
 
-	static _parseRow(row, fileOffset = 0) {
+	static _parseRow(row, fileOffset = 0, checkParity = true) {
 		const meta = TapeStore._parseRowMeta(row, fileOffset)
 		if (!meta) return null
 		meta.data = [
 			TapeStore._decodeCell(row, 0, meta.cellHashes[0]),
 			TapeStore._decodeCell(row, TAPE_SYMBOL_BYTES, meta.cellHashes[1]),
 		]
-		meta.parity = TapeStore._decodeCell(row, 2 * TAPE_SYMBOL_BYTES, meta.cellHashes[2])
+		if (checkParity) meta.parity = TapeStore._decodeCell(row, 2 * TAPE_SYMBOL_BYTES, meta.cellHashes[2])
 		return meta
 	}
 
 	static _rowBuffer(archiveId, group, rowPosition, sourceLength, indexOffset, firstData, secondData, parity) {
 		const metadata = TapeStore._makeMeta(archiveId, group, rowPosition, sourceLength, indexOffset, firstData, secondData, parity)
-		const bytes = Buffer.concat([firstData, secondData, parity, metadata])
-		if (bytes.length !== TAPE_ROW_CHARS) throw new Error('encoded tape row is not exactly 128 characters')
-		return Buffer.from(brailleEnc(bytes) + '\n', 'utf8')
+		const row = Buffer.allocUnsafe(TAPE_ROW_BYTES)
+		let offset = 0
+		for (const bytes of [firstData, secondData, parity, metadata]) for (const value of bytes) {
+			row[offset++] = 0xe2
+			row[offset++] = 0xa0 | (value >> 6)
+			row[offset++] = 0x80 | (value & 63)
+		}
+		if (offset !== TAPE_ROW_BYTES - 1) throw new Error('encoded tape row is not exactly 128 characters')
+		row[offset] = TAPE_NEWLINE
+		return row
 	}
 
 	static _beginWriter(filePath, options) {
@@ -940,7 +938,12 @@ class TapeStore {
 	}
 
 	_loadWindow(first) {
-		if (this.window?.first === first) return this.window
+		const cached = this.windows.get(first)
+		if (cached) {
+			this.windows.delete(first)
+			this.windows.set(first, cached)
+			return cached
+		}
 		const count = Math.min(WINDOW_GROUPS, this.info.groupCount - first)
 		const rowCount = count * PARITY_SHARDS
 		const sequence = first * PARITY_SHARDS
@@ -949,11 +952,13 @@ class TapeStore {
 		const data = Buffer.allocUnsafe(rowCount * TAPE_ROW_BYTES)
 		const contiguous = start >= 0 && end === start + (rowCount - 1) * TAPE_ROW_BYTES &&
 			readInto(this.fd, data, data.length, start) === data.length
-		this.window = { first, count, sequence, data: contiguous ? data : null }
-		return this.window
+		const window = { count, sequence, data: contiguous ? data : null }
+		this.windows.set(first, window)
+		if (this.windows.size > this.windowCacheCount) this.windows.delete(this.windows.keys().next().value)
+		return window
 	}
 
-	_readGroup(group, report) {
+	_readGroup(group, report, checkParity = false) {
 		const physical = physicalGroup(group, this.info.groupCount)
 		const first = Math.floor(physical / WINDOW_GROUPS) * WINDOW_GROUPS
 		const window = this._loadWindow(first)
@@ -964,16 +969,16 @@ class TapeStore {
 			const sequence = window.sequence + stripe * window.count + physical - first
 			const local = (sequence - window.sequence) * TAPE_ROW_BYTES
 			const location = this._rowOffset(sequence)
-			let row = window.data && TapeStore._parseRow(window.data.subarray(local, local + TAPE_ROW_BYTES))
+			let row = window.data && TapeStore._parseRow(window.data.subarray(local, local + TAPE_ROW_BYTES), 0, checkParity)
 			if ((!row || row.rowSequence !== sequence) && location >= 0 && readInto(this.fd, buffer, buffer.length, location) === buffer.length) {
-				row = TapeStore._parseRow(buffer)
+				row = TapeStore._parseRow(buffer, 0, checkParity)
 			}
 			if (!row || row.rowSequence !== sequence || !this._sameSegment(row)) {
 				if (this.aligned) {
 					this.aligned = false
 					this._scanRows()
-					this.window = null
-					return this._readGroup(group, report)
+					this.windows.clear()
+					return this._readGroup(group, report, checkParity)
 				}
 				continue
 			}
@@ -984,7 +989,8 @@ class TapeStore {
 		}
 		const bad = []
 		if (report.present_rows !== undefined) report.present_rows += present
-		for (let i = 0; i < TOTAL_SHARDS; i++) if (!shards[i]) bad.push(i)
+		for (let i = 0; i < (checkParity ? TOTAL_SHARDS : DATA_SHARDS); i++) if (!shards[i]) bad.push(i)
+		if (bad.length && !checkParity) return this._readGroup(group, report, true)
 		if (bad.length && !repairGroup(group, shards, bad, report)) throw new Error(report.error)
 		return Buffer.concat(shards.slice(0, DATA_SHARDS), GROUP_BYTES)
 	}
@@ -1014,7 +1020,7 @@ class TapeStore {
 	*_sourceBatches(report, options, groupLimit) {
 		const every = Math.max(1, Number(options?.progressEvery) || Math.ceil(groupLimit / 100))
 		for (let group = 0; group < groupLimit; group++) {
-			const data = this._readGroup(group, report)
+			const data = this._readGroup(group, report, Boolean(options))
 			if ((group + 1) % every === 0 || group + 1 === groupLimit) {
 				options?.progress?.({ phase: 'verify-parity', groups: group + 1, total_groups: groupLimit })
 			}
@@ -1114,6 +1120,32 @@ class TapeStore {
 		return this.records ? this.records.get(key) || null : null
 	}
 
+	_lowerBound(key) {
+		let first = 0
+		let end = this.indexEntries.length
+		while (first < end) {
+			const middle = Math.floor((first + end) / 2)
+			if (this.indexEntries[middle].path < key) first = middle + 1
+			else end = middle
+		}
+		return first
+	}
+
+	stat(virtualPath) {
+		this.assertOpen()
+		const key = safeVirtualPath(String(virtualPath).replace(/[\\/]+$/, ''))
+		const item = this._find(key) || this._find(key + '/')
+		return item ? { ...item } : null
+	}
+
+	describe() {
+		this.assertOpen()
+		const parts = this.segments || [this]
+		return { format_version: this.formatVersion, tape_bytes: this.openSize || 0, row_glyphs: TAPE_ROW_CHARS,
+			segments: this.info || this.segments ? parts.length : 0, rows: parts.reduce((count, part) => count + (part.rows?.length || 0), 0),
+			records: this.indexEntries.filter(item => item.kind === 'record').length }
+	}
+
 	_cacheDedupeBlock(offset, value) {
 		if (!this.blockCacheBytes || value.length > this.blockCacheBytes) return
 		const key = String(offset) + ':' + value.length
@@ -1161,9 +1193,11 @@ class TapeStore {
 	*entries(options = {}) {
 		this.assertOpen()
 		const prefix = options.prefix ? safeVirtualPath(options.prefix).replace(/\/?$/, '/') : ''
-		const after = String(options.after || '')
-		for (const item of this.indexEntries) {
-			if (item.kind !== 'record' || item.path < prefix + after || prefix && !item.path.startsWith(prefix)) continue
+		const after = prefix + String(options.after || '')
+		for (let i = this._lowerBound(after); i < this.indexEntries.length; i++) {
+			const item = this.indexEntries[i]
+			if (prefix && !item.path.startsWith(prefix)) break
+			if (item.kind !== 'record' || item.path === after) continue
 			yield { ...item }
 		}
 	}
@@ -1181,7 +1215,7 @@ class TapeStore {
 		for (const { frame, offset } of this._scanFrames()) {
 			if (frame[5] & 4) continue
 			const key = decodeFramePath(frame)
-			if (key < after || (prefix && !key.startsWith(prefix))) continue
+			if (key <= after || (prefix && !key.startsWith(prefix))) continue
 			const meta = this._find(key)
 			if (!meta || meta.kind !== 'record' || meta.frameOffset !== offset || meta.frameLength !== frame.length) throw new Error('record metadata disagrees with tape index')
 			yield this._decodeFrame(frame, meta)
@@ -1194,8 +1228,9 @@ class TapeStore {
 		const after = String(options.after || '')
 		const limit = Math.max(1, Math.min(10000, Number(options.limit) || 100))
 		const found = new Map()
-		for (const item of this.indexEntries) {
-			if (item.path < prefix || prefix && !item.path.startsWith(prefix)) continue
+		for (let i = this._lowerBound(prefix + after); i < this.indexEntries.length; i++) {
+			const item = this.indexEntries[i]
+			if (!item.path.startsWith(prefix)) break
 			const rest = item.path.slice(prefix.length)
 			if (!rest) continue
 			const slash = rest.indexOf('/')
@@ -1225,7 +1260,7 @@ class TapeStore {
 			this.groupCache?.clear()
 			this.blockCache.clear()
 			this.blockCacheUsed = 0
-			this.window = null
+			this.windows.clear()
 			let frames = 0
 			for (const { frame, offset } of this._scanFrames(report, options)) {
 				const key = decodeFramePath(frame) + ((frame[5] & 4) && frame.readUInt32BE(20) === 1 ? '/' : '')
@@ -1242,7 +1277,8 @@ class TapeStore {
 		}
 		this.stats.damaged_cells = report.damaged_cells
 		this.stats.repaired_groups = report.repaired_groups
-		return { rows: this.rows.length, missing_rows: report.error ? null : this.rows.length - report.present_rows, ...report, repairable: !report.error }
+		return { rows: this.rows.length, missing_rows: report.error ? null : this.rows.length - report.present_rows,
+			physical_byte_delta: this.end - this.start - this.rows.length * TAPE_ROW_BYTES, ...report, repairable: !report.error }
 	}
 
 	_decodeFrame(frame, meta) {
@@ -1262,8 +1298,8 @@ class TapeStore {
 			}
 		}
 		const pathEntries = [...records.values()].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0)
-		this._replace(pathEntries, directories)
-		return { records: pathEntries.filter(item => item.kind === 'record').length, rebuilt: true }
+		const result = this._replace(pathEntries, directories)
+		return { records: pathEntries.filter(item => item.kind === 'record').length, rebuilt: true, previous: result.previous, tape_bytes: result.tape_bytes }
 	}
 
 	_replace(records, extraDirectories = []) {
@@ -1376,8 +1412,17 @@ class TapeStore {
 		}
 		const segment = this.segments.length
 		this.segments.push(part)
-		for (const item of part.indexEntries) this.records.set(item.path, { ...item, segment })
-		this.indexEntries = [...this.records.values()].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0)
+		const merged = []
+		let previous = 0
+		for (const item of part.indexEntries) {
+			while (previous < this.indexEntries.length && this.indexEntries[previous].path < item.path) merged.push(this.indexEntries[previous++])
+			if (this.indexEntries[previous]?.path === item.path) previous++
+			const indexed = { ...item, segment }
+			this.records.set(item.path, indexed)
+			merged.push(indexed)
+		}
+		while (previous < this.indexEntries.length) merged.push(this.indexEntries[previous++])
+		this.indexEntries = merged
 		this.nextSequence = Math.max(this.nextSequence, part.nextSequence)
 		this.generation = part.generation
 		this.openSize = end
@@ -1395,14 +1440,17 @@ class TapeStore {
 	maintain(options = {}) {
 		this.assertOpen()
 		if (this.readOnly) throw new Error('tape was opened read-only')
-		const live = []
 		const directories = this.indexEntries.filter(item => item.kind === 'directory').map(item => item.path)
-		for (const record of this.scan()) {
-			live.push({ id: record.id, path: record.path, value: record.data, contentType: record.contentType, sequence: record.sequence })
-			if (options.progress && live.length % 1000 === 0) options.progress({ records: live.length })
+		const store = this
+		function* live() {
+			let count = 0
+			for (const item of store.entries()) {
+				const { data, ...record } = store.get(item.path)
+				yield { ...record, value: data }
+				if (++count % 1000 === 0) options.progress?.({ records: count })
+			}
 		}
-		const result = this._replace(live, directories)
-		return { records: live.length, ...result }
+		return this._replace(live(), directories)
 	}
 
 	close(commit = true) {
