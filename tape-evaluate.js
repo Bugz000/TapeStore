@@ -6,11 +6,11 @@ const crypto = require('node:crypto')
 const { performance } = require('node:perf_hooks')
 const { TapeStore } = require('./tape-store')
 
-const out = path.join(__dirname, 'bench', 'v9')
+const out = path.join(__dirname, 'bench', 'v9-2000')
 const dataset = path.join(__dirname, 'dataset')
-const maxBytes = 5_000_000
+const sampleCount = 2000
+const maxBytes = 52_000_000
 const started = performance.now()
-const deadline = started + 285_000
 const block = 4096
 const rowBytes = 385
 fs.mkdirSync(out, { recursive: true })
@@ -29,10 +29,6 @@ function reset(name) {
 	if (fs.existsSync(file)) fs.unlinkSync(file)
 	return file
 }
-function checkTime() {
-	if (performance.now() >= deadline) throw new Error('evaluation time budget reached')
-}
-
 function* filesUnder(directory) {
 	for (const entry of fs.readdirSync(directory, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
 		const file = path.join(directory, entry.name)
@@ -46,20 +42,22 @@ function datasetCases() {
 	const roots = fs.readdirSync(dataset, { withFileTypes: true }).filter(entry => entry.isDirectory()).map(entry => path.join(dataset, entry.name)).sort()
 	const chosen = roots.length >= 3 ? [roots[0], roots[Math.floor(roots.length / 2)], roots.at(-1)] : [dataset]
 	const visited = new Set()
-	return chosen.map((root, i) => {
+	return chosen.flatMap((root, i) => {
 		const records = []
-		let inspected = 0
-		for (const source of filesUnder(root)) {
-			checkTime()
-			if (++inspected > 2048 || records.length >= (chosen.length === 1 ? 180 : 60)) break
-			if (visited.has(source) || fs.statSync(source).size > 4096) continue
-			visited.add(source)
-			const value = fs.readFileSync(source)
-			if (value.length > 4096) continue
-			records.push({ path: path.relative(dataset, source).split(path.sep).join('/'), source, value })
+		for (const scope of new Set([root, dataset])) {
+			for (const source of filesUnder(scope)) {
+				if (records.length >= sampleCount) break
+				if (visited.has(source) || fs.statSync(source).size > 4096) continue
+				visited.add(source)
+				const value = fs.readFileSync(source)
+				if (value.length > 4096) continue
+				records.push({ path: path.relative(dataset, source).split(path.sep).join('/'), source, value })
+			}
+			if (records.length >= sampleCount) break
 		}
-		return { name: 'dataset-' + (i + 1), records: records.sort(compare) }
-	}).filter(item => item.records.length)
+		if (records.length === sampleCount) return [{ name: 'dataset-' + (i + 1), records: records.sort(compare) }]
+		return []
+	})
 }
 
 function generated(name, count, value) {
@@ -69,16 +67,16 @@ function generated(name, count, value) {
 		const virtual = String(i).padStart(4, '0') + '.txt'
 		const source = path.join(directory, virtual)
 		const data = Buffer.from(value(i))
-		fs.writeFileSync(source, data)
+		if (!fs.existsSync(source)) fs.writeFileSync(source, data)
 		return { path: virtual, source, value: data }
 	})
 	return { name, records }
 }
 
 function benchmark(group, variant, baseline) {
-	checkTime()
 	const { name, records } = group
-	const file = reset(name + '-' + variant.name + '.tape')
+	const keep = variant.name === 'paged-text' && (name === 'dataset-1' || name === 'tiny') || name === 'unique' && variant.name === 'raw-payload'
+	const file = reset(keep ? name + '-' + variant.name + '.tape' : 'working.tape')
 	const packed = timed(() => TapeStore.bulkLoad(file, records, { ...variant.options, maxTapeBytes: maxBytes }))
 	const opened = timed(() => TapeStore.open(file, { readOnly: true }))
 	const store = opened.value
@@ -96,9 +94,12 @@ function benchmark(group, variant, baseline) {
 			if (count !== records.length) throw new Error('record count disagrees')
 		}).ms))
 		const seeking = seekOrder(records)
-		const seekStore = TapeStore.open(file, { readOnly: true })
+		const seekOpened = timed(() => TapeStore.open(file, { readOnly: true, ...variant.openOptions }))
+		const seekStore = seekOpened.value
 		let seeks
 		let repeatedSeeks
+		let onDemand
+		let onDemandOpenMs
 		try {
 			seeks = seeking.map(record => {
 				const result = timed(() => seekStore.get(record.path))
@@ -107,6 +108,12 @@ function benchmark(group, variant, baseline) {
 			})
 			repeatedSeeks = seeking.map(record => timed(() => seekStore.get(record.path)).ms)
 		} finally { seekStore.close(false) }
+		if (name.startsWith('dataset') && variant.name === 'paged-text') {
+			const lazy = timed(() => TapeStore.open(file, { readOnly: true, prefetchPages: false }))
+			onDemandOpenMs = lazy.ms
+			try { onDemand = seeking.map(record => timed(() => lazy.value.get(record.path)).ms) }
+			finally { lazy.value.close(false) }
+		}
 		const verified = timed(() => store.verify())
 		if (!verified.value.repairable) throw new Error(JSON.stringify(verified.value))
 		const stats = packed.value
@@ -137,17 +144,23 @@ function benchmark(group, variant, baseline) {
 			raw_seek_p50_ms: rounded(median(baseline.seeks)), raw_seek_p95_ms: rounded(p95(baseline.seeks)),
 			tape_seek_p50_ms: rounded(median(seeks)), tape_seek_p95_ms: rounded(p95(seeks)),
 			tape_repeat_seek_p95_ms: rounded(p95(repeatedSeeks)), tape_first_seek_ms: rounded(seeks[0]),
+			tape_seek_open_ms: rounded(seekOpened.ms), tape_open_plus_all_seeks_ms: rounded(seekOpened.ms + seeks.reduce((sum, n) => sum + n, 0)),
+			on_demand_seek_p95_ms: onDemand ? rounded(p95(onDemand)) : null,
+			on_demand_open_plus_all_seeks_ms: onDemand ? rounded(onDemandOpenMs + onDemand.reduce((sum, n) => sum + n, 0)) : null,
 			raw_seek_total_ms: rounded(baseline.seeks.reduce((sum, n) => sum + n, 0)), tape_seek_total_ms: rounded(seeks.reduce((sum, n) => sum + n, 0)),
 			read_only_extrapolation_200k_raw_s: rounded(200000 * baseline.scanMs / records.length / 1000),
 			read_only_extrapolation_200k_tape_s: rounded(200000 * scanMs / records.length / 1000),
 			estimated_raw_4k_200k_bytes: Math.round(200000 * baseline.allocatedBytes / records.length),
 			estimated_tape_4k_200k_bytes: Math.round(200000 * tapeAllocated / records.length)
 		}
-	} finally { store.close(false) }
+	} finally {
+		store.close(false)
+		if (!keep) fs.unlinkSync(file)
+	}
 }
 
 function seekOrder(records) {
-	return records.map((record, i) => ({ record, order: Math.imul(i + 1, 0x9e3779b1) >>> 0 })).sort((a, b) => a.order - b.order).slice(0, 32).map(x => x.record)
+	return records.map((record, i) => ({ record, order: Math.imul(i + 1, 0x9e3779b1) >>> 0 })).sort((a, b) => a.order - b.order).map(x => x.record)
 }
 function baseline(records) {
 	const scan = () => {
@@ -242,7 +255,7 @@ function checkPageRecovery(file, records) {
 	}
 	const damaged = reset('page-recovery.tape')
 	fs.writeFileSync(damaged, data)
-	const store = TapeStore.open(damaged, { readOnly: true })
+	const store = TapeStore.open(damaged, { readOnly: true, prefetchPages: false })
 	try {
 		const record = store.get(indexed.record.path)
 		const report = store.verify()
@@ -253,7 +266,7 @@ function checkPageRecovery(file, records) {
 
 function checkIndexSalvage() {
 	const file = reset('index-salvage.tape')
-	const records = Array.from({ length: 1000 }, (_, i) => ({ path: 'files/' + String(i).padStart(4, '0'), value: 'record ' + i }))
+	const records = Array.from({ length: sampleCount }, (_, i) => ({ path: 'files/' + String(i).padStart(4, '0'), value: 'record ' + i }))
 	records.push({ path: 'gone', kind: 'tombstone' })
 	TapeStore.bulkLoad(file, records, { extraDirectories: ['empty'], maxTapeBytes: maxBytes })
 	const data = geometry(file)
@@ -273,28 +286,26 @@ function checkIndexSalvage() {
 	const salvage = TapeStore.open(file, { skipIndex: true })
 	try {
 		const result = timed(() => salvage.rebuildIndex())
-		if (result.value.records !== 1000 || !salvage.verify().repairable || salvage.stat('gone')?.kind !== 'tombstone' || salvage.stat('empty')?.kind !== 'directory') throw new Error('index salvage lost files or metadata')
-		return { case: 'unrecoverable_index_only', rebuilt_records: 1000, preserved_directory_and_tombstone: true, rebuild_ms: rounded(result.ms) }
+		if (result.value.records !== sampleCount || !salvage.verify().repairable || salvage.stat('gone')?.kind !== 'tombstone' || salvage.stat('empty')?.kind !== 'directory') throw new Error('index salvage lost files or metadata')
+		return { case: 'unrecoverable_index_only', rebuilt_records: sampleCount, preserved_directory_and_tombstone: true, rebuild_ms: rounded(result.ms) }
 	} finally { salvage.close(false) }
 }
 
 const real = datasetCases()
-const repeated = generated('repeated', 100, () => Buffer.concat(Array.from({ length: 32 }, (_, i) => crypto.createHash('sha256').update(String(i)).digest())))
-const tiny = generated('tiny', 160, i => 'entry ' + i + ': a compact note with a recurring sentence\n')
-const unique = generated('unique', 80, i => Buffer.concat(Array.from({ length: 32 }, (_, j) => crypto.createHash('sha256').update(i + ':' + j).digest())))
+const identical = Buffer.concat(Array.from({ length: 32 }, (_, i) => crypto.createHash('sha256').update(String(i)).digest()))
+const repeated = generated('repeated', sampleCount, () => identical)
+const tiny = generated('tiny', sampleCount, i => 'entry ' + i + ': a compact note with a recurring sentence\n')
+const unique = generated('unique', sampleCount, i => Buffer.concat(Array.from({ length: 32 }, (_, j) => crypto.createHash('sha256').update(i + ':' + j).digest())))
 const cases = [...real, tiny, repeated, unique]
-const independentVariants = [
+const variants = [
 	{ name: 'raw-payload', options: { compressionMethod: 'none', deduplicateBlocks: false } },
 	{ name: 'dedupe-only', options: { compressionMethod: 'none' } },
-	{ name: 'deflate', options: { compressionMethod: 'deflate', dictionary: false, deduplicateBlocks: false } },
-	{ name: 'brotli', options: { compressionMethod: 'brotli', dictionary: false, deduplicateBlocks: false } },
-	{ name: 'brotli-dedupe', options: { compressionMethod: 'brotli', dictionary: false } },
-	{ name: 'adaptive-dictionary', options: { compressionMethod: 'brotli' } },
-	{ name: 'deflate-dictionary-fast', options: { compressionMethod: 'deflate', compressionLevel: 1 } },
-	{ name: 'brotli-dictionary-dense', options: { compressionMethod: 'brotli', compressionLevel: 8 } }
-]
-const variants = [
-	...independentVariants.map(variant => ({ ...variant, options: { ...variant.options, pagePacking: false } })),
+	{ name: 'deflate', options: { compressionMethod: 'deflate', dictionary: false, deduplicateBlocks: false, pagePacking: false } },
+	{ name: 'brotli', options: { compressionMethod: 'brotli', dictionary: false, deduplicateBlocks: false, pagePacking: false } },
+	{ name: 'brotli-dedupe', options: { compressionMethod: 'brotli', dictionary: false, pagePacking: false } },
+	{ name: 'adaptive-dictionary', options: { compressionMethod: 'brotli', pagePacking: false } },
+	{ name: 'deflate-dictionary-fast', options: { compressionMethod: 'deflate', compressionLevel: 1, pagePacking: false } },
+	{ name: 'brotli-dictionary-dense', options: { compressionMethod: 'brotli', compressionLevel: 8, pagePacking: false } },
 	{ name: 'paged-text', options: {} },
 	{ name: 'paged-text-dense', options: { compressionLevel: 6 } },
 	{ name: 'paged-text-small', options: { pageRecords: 12 } },
@@ -303,7 +314,12 @@ const variants = [
 const results = []
 for (const group of cases) {
 	const raw = baseline(group.records)
-	for (const variant of variants) results.push(benchmark(group, variant, raw))
+	for (const variant of variants) {
+		const row = benchmark(group, variant, raw)
+		results.push(row)
+		console.log(group.name, variant.name, row.im, 'seek p95 ms raw/tape:', row.raw_seek_p95_ms, '/', row.tape_seek_p95_ms,
+			'full pass ms raw/tape including open:', row.raw_seek_total_ms, '/', row.tape_open_plus_all_seeks_ms)
+	}
 }
 const exemplar = real[0] || tiny
 const sample = path.join(out, 'benchmark-sample-v9.tape')
@@ -353,13 +369,12 @@ function summaryRow(row, baseline = false) {
 		files_per_s: baseline ? row.raw_files_per_s : row.virtual_files_per_s,
 		allocated_4k_bytes: baseline ? row.raw_4k_bytes : row.tape_4k_bytes,
 		read_gain_pct: row.read_speed_gain_pct, space_saved_pct: row.allocation_saved_pct,
-		seek_p95_ms: baseline ? row.raw_seek_p95_ms : row.tape_seek_p95_ms }
+		seek_p95_ms: baseline ? row.raw_seek_p95_ms : row.tape_seek_p95_ms,
+		all_seeks_ms: baseline ? row.raw_seek_total_ms : row.tape_open_plus_all_seeks_ms }
 }
 
 const rawSummary = baselines.map(row => summaryRow(row, true))
 const tapeSummary = tapeRows.map(row => summaryRow(row))
-const summaryColumns = Object.keys(rawSummary[0])
-writeTsv('tsv_summarised.tsv', summaryColumns, [...rawSummary, ...tapeRows.filter(row => row.configuration === 'paged-text').map(row => summaryRow(row))])
 
 function box(headers, rows) {
 	const values = rows.map(row => row.map(String))
@@ -369,17 +384,18 @@ function box(headers, rows) {
 	return [edge('┌', '┬', '┐'), line(headers), edge('├', '┼', '┤'), ...values.map(line), edge('└', '┴', '┘')].join('\n')
 }
 
-const headers = ['Workload', 'Mode', 'Files', 'IM', 'Files/s', '4 KiB alloc.', 'Read gain', 'Space saved', 'Seek p95 ms']
+const headers = ['Workload', 'Mode', 'Files', 'IM', 'Files/s', '4 KiB alloc.', 'Read gain', 'Space saved', 'Seek p95 ms', 'Open + seeks ms']
 const percent = value => (value > 0 ? '+' : '') + value.toFixed(1) + '%'
 const cells = row => [row.workload, row.mode, row.files, row.im, row.files_per_s.toLocaleString('en-US'),
-	row.allocated_4k_bytes.toLocaleString('en-US'), percent(row.read_gain_pct), percent(row.space_saved_pct), row.seek_p95_ms.toFixed(3)]
+	row.allocated_4k_bytes.toLocaleString('en-US'), percent(row.read_gain_pct), percent(row.space_saved_pct), row.seek_p95_ms.toFixed(3), row.all_seeks_ms.toFixed(1)]
 const summaryText = [
 	'RAW FILE PERFORMANCE — INDIVIDUAL FILES ON DISK (NoSQL-style baseline)',
 	'The dataset rows read the original files from dataset/. Every raw workload starts at IM+0.',
 	box(headers, rawSummary.map(cells)), '',
 	'TAPE PERFORMANCE — SAME FILES, COMPARED WITH THE RAW ROW ABOVE',
-	'“Tape / no compression or dedupe” still uses Braille rows and parity. Seek p95 includes first page loads.',
+	'“Tape / no compression or dedupe” still uses Braille rows and parity. Each pass seeks all 2,000 paths.',
+	'Lookups start after opening the tape. The detailed TSV includes tape open time and open plus all seeks.',
 	box(headers, tapeSummary.map(cells)), ''
 ].join('\n')
-fs.writeFileSync(path.join(__dirname, 'tsv_summary.txt'), summaryText)
+fs.writeFileSync(path.join(__dirname, 'tsv_summarised.tsv'), summaryText)
 console.log(summaryText)

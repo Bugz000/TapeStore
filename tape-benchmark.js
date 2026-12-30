@@ -12,8 +12,8 @@ const cloudDir = path.join(projectDir, 'dataset')
 const benchDir = path.join(projectDir, 'bench')
 const outputArg = process.argv.slice(2).find(function (value) { return !value.startsWith('--') })
 const tapePath = path.resolve(outputArg || path.join(benchDir, 'dataset-benchmark.tape'))
-const MAX_BENCHMARK_TAPE_BYTES = 5 * 1024 * 1024
-const DEFAULT_BENCHMARK_RECORDS = 40
+const MAX_BENCHMARK_TAPE_BYTES = 52_000_000
+const DEFAULT_BENCHMARK_RECORDS = 2000
 const skipPack = process.argv.includes('--skip-pack')
 const skipScan = process.argv.includes('--skip-scan')
 const inventoryOnly = process.argv.includes('--inventory-only')
@@ -148,7 +148,7 @@ async function run() {
 		progress('pack-done', packResult)
 	}
 	if (!fs.existsSync(tapePath)) throw new Error('tape output is missing')
-	if (fs.statSync(tapePath).size > MAX_BENCHMARK_TAPE_BYTES) throw new Error('benchmark refuses tape output larger than 5 MiB')
+	if (fs.statSync(tapePath).size > MAX_BENCHMARK_TAPE_BYTES) throw new Error('benchmark refuses tape output larger than 52 MB')
 	const tape = TapeStore.open(tapePath, { readOnly: true })
 	const report = {
 		format: 'Headerless Braille Tape v' + tape.formatVersion,
