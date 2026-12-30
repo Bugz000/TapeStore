@@ -60,7 +60,7 @@ const MAINTENANCE_PATH = '@tapestore/settings.json'
 const MAINTENANCE_ID = 'TapeStore maintenance settings v1'
 const MAINTENANCE_CONTENT_TYPE = 'application/vnd.tapestore.settings+json'
 const MAINTENANCE_DEFAULTS = Object.freeze({ compressionMethod: 'brotli', compressionLevel: 4, pageRecords: 24,
-	deduplicateRecords: true, deduplicateBlocks: true, jsonColumnPages: true, binaryHexPages: true, pagePathReferences: true,
+	deduplicateRecords: true, deltaRecords: false, deduplicateBlocks: true, jsonColumnPages: true, binaryHexPages: true, pagePathReferences: true,
 	redundancy: true })
 
 function validateMaintenanceSettings(changes) {
@@ -561,8 +561,16 @@ function decodeRecord(frame, manifestItem, readBlock, cacheBlock, dictionary, he
 		const offset = reader.number()
 		const length = reader.number()
 		const pageOffset = reader.number() - 1
-		if (reader.offset() !== stored.length || length < FRAME_HEADER_BYTES || offset + length > manifestItem.frameOffset) throw new Error('payload reference points outside preceding frames')
-		stored = readPayload(offset, length, pageOffset)
+		if (length < FRAME_HEADER_BYTES || offset + length > manifestItem.frameOffset) throw new Error('payload reference points outside preceding frames')
+		const target = readPayload(offset, length, pageOffset)
+		if (reader.offset() === stored.length) stored = target
+		else {
+			const prefix = reader.number()
+			const suffix = reader.number()
+			const middle = reader.bytes(stored.length - reader.offset())
+			if (!prefix && !suffix || prefix + suffix > target.length || prefix + suffix + middle.length !== rawLength) throw new Error('invalid payload delta bounds')
+			stored = Buffer.concat([target.subarray(0, prefix), middle, target.subarray(target.length - suffix)])
+		}
 	}
 	if (usesBlockReferences) {
 		const chunks = []
@@ -1233,14 +1241,19 @@ class TapeStore {
 			pagePacking, directoryPages, pageRecordLimit, page: [], pageBytes: 0, pagesWritten: 0, pageRawBytes: 0, pagePackedBytes: 0,
 			directoryPagesWritten: 0, jsonColumnPages: 0, pagePathReferences: 0,
 			dedupeBlocksSeen: 0, deduplicatedBlocks: 0, deduplicatedBytes: 0,
-			whole: options.deduplicateRecords ? new Map() : null, duplicateRecords: 0, referenceSavedBytes: 0 }
+			whole: options.deduplicateRecords || options.deltaRecords ? new Map() : null, duplicateRecords: 0, deltaRecords: 0, referenceSavedBytes: 0 }
 	}
 
 	static _queueRecord(context, item) {
 		if (context.whole && (!item.kind || item.kind === 'record')) {
 			const data = Buffer.isBuffer(item.value) ? item.value : Buffer.from(typeof item.value === 'string' ? item.value : JSON.stringify(item.value))
-			if (data.length >= 128) item = { ...item, payloadKey: sha256(data) }
-			if (context.pagePacking && context.whole.has(item.payloadKey) && TapeStore._encodeAlias(context, item, item.sequence ?? context.sequence)) {
+			const keys = []
+			if (context.options.deduplicateRecords && data.length >= 128) keys.push(sha256(data))
+			if (context.options.deltaRecords && data.length >= 512 && data.length <= 64 * 1024) {
+				keys.push('p' + crc32(data.subarray(0, 128)), 's' + crc32(data.subarray(-128)))
+			}
+			item = { ...item, payloadKeys: keys }
+			if (context.pagePacking && TapeStore._encodeAlias(context, item, item.sequence ?? context.sequence)) {
 				TapeStore._flushPage(context)
 				return TapeStore._appendWriterRecord(context, item)
 			}
@@ -1313,7 +1326,7 @@ class TapeStore {
 			const pageLength = record.frame.length - removed
 			context.entries.push({ kind: 'record', id: record.id, path: record.path, sequence: record.sequence,
 				frameOffset: context.frameOffset, frameLength, pageOffset, pageLength })
-			TapeStore._rememberPayload(context, items[i].payloadKey)
+			TapeStore._rememberPayload(context, items[i].payloadKeys)
 			pageOffset += pageLength
 			context.frameMetadataBytes += pageLength - record.rawLength
 			TapeStore._countRecord(context, record)
@@ -1382,7 +1395,7 @@ class TapeStore {
 		for (const [i, { path, id, sequence, data }] of records.entries()) {
 			TapeStore._checkRecordOrder(context, path)
 			context.entries.push({ kind: 'record', path, id, sequence, frameOffset: context.frameOffset, frameLength, pageOffset, pageLength: data.length })
-			TapeStore._rememberPayload(context, items[i].payloadKey)
+			TapeStore._rememberPayload(context, items[i].payloadKeys)
 			pageOffset += data.length
 			TapeStore._countRecord(context, { rawLength: data.length, blocksSeen: Math.ceil(data.length / DEDUPE_BLOCK_BYTES), deduplicatedBlocks: 0, deduplicatedBytes: 0 })
 		}
@@ -1451,9 +1464,10 @@ class TapeStore {
 		writeAll(context.sourceFd, encoded.frame, null)
 		context.entries.push({ kind, id: encoded.id, path: encoded.path + (kind === 'directory' ? '/' : ''), sequence: encoded.sequence, frameOffset: context.frameOffset, frameLength: encoded.frame.length })
 		if (encoded.referenceSaved) {
-			context.duplicateRecords++
+			if (encoded.delta) context.deltaRecords++
+			else context.duplicateRecords++
 			context.referenceSavedBytes += encoded.referenceSaved
-		} else TapeStore._rememberPayload(context, item.payloadKey)
+		} else TapeStore._rememberPayload(context, item.payloadKeys)
 		context.frameOffset += encoded.frame.length
 		const metadataBytes = FRAME_HEADER_BYTES + encoded.frame.readUInt16BE(14) + encoded.frame.readUInt16BE(16) + encoded.frame.readUInt16BE(18)
 		context.frameMetadataBytes += metadataBytes
@@ -1462,29 +1476,53 @@ class TapeStore {
 		TapeStore._countRecord(context, encoded)
 	}
 
-	static _rememberPayload(context, key) {
-		if (key && !context.whole.has(key) && context.whole.size < 65_536) context.whole.set(key, context.entries.at(-1))
+	static _rememberPayload(context, keys) {
+		for (const key of keys ?? []) if (!context.whole.has(key) && context.whole.size < 65_536) context.whole.set(key, context.entries.at(-1))
 	}
 
 	static _encodeAlias(context, item, sequence) {
-		const prior = context.whole?.get(item.payloadKey)
-		if (!prior) return null
+		if (!item.payloadKeys?.length) return null
+		const candidates = [...new Set(item.payloadKeys.map(key => context.whole.get(key)).filter(Boolean))]
+		if (!candidates.length) return null
 		const alias = encodeRecord(item, sequence, 0, 'none', { compactPaths: context.options.compactPaths })
-		const descriptor = Buffer.concat([varUInt(prior.frameOffset), varUInt(prior.frameLength), varUInt((prior.pageOffset ?? -1) + 1)])
 		const alternative = compressRaw(alias.data, context.options.compressionLevel ?? 4, context.options.compressionMethod || 'brotli', context.dedupe.dictionary)
-		if (descriptor.length + 8 >= alternative.stored.length) return null
+		if (alternative.stored.length <= 11) return null
 		const read = (offset, length) => {
 			const bytes = Buffer.allocUnsafe(length)
 			if (readInto(context.sourceFd, bytes, length, offset) !== length) throw new Error('canonical payload was truncated during maintenance')
 			return bytes
 		}
-		const source = read(prior.frameOffset, prior.frameLength)
-		const data = prior.pageOffset === undefined ? decodeRecord(source, prior, read, undefined, context.dedupe.dictionary).data : pagePayload(decodePage(source), prior.pageOffset)
-		if (!data.equals(alias.data)) return null
+		let descriptor
+		let delta = false
+		for (const prior of candidates) {
+			if (context.lastCanonical?.entry !== prior) {
+				const source = read(prior.frameOffset, prior.frameLength)
+				const data = prior.pageOffset === undefined ? decodeRecord(source, prior, read, undefined, context.dedupe.dictionary).data : pagePayload(decodePage(source), prior.pageOffset)
+				context.lastCanonical = { entry: prior, data }
+			}
+			const target = context.lastCanonical.data
+			const locator = [varUInt(prior.frameOffset), varUInt(prior.frameLength), varUInt((prior.pageOffset ?? -1) + 1)]
+			const exact = target.equals(alias.data)
+			if (exact && !context.options.deduplicateRecords || !exact && !context.options.deltaRecords) continue
+			if (!exact) {
+				let prefix = 0
+				let suffix = 0
+				const end = Math.min(target.length, alias.data.length)
+				while (prefix < end && target[prefix] === alias.data[prefix]) prefix++
+				while (suffix < end - prefix && target[target.length - suffix - 1] === alias.data[alias.data.length - suffix - 1]) suffix++
+				if (prefix + suffix < 128) continue
+				locator.push(varUInt(prefix), varUInt(suffix), alias.data.subarray(prefix, alias.data.length - suffix))
+			}
+			const candidate = Buffer.concat(locator)
+			if (candidate.length + 8 >= (descriptor?.length ?? alternative.stored.length)) continue
+			descriptor = candidate
+			delta = !exact
+		}
+		if (!descriptor) return null
 		const header = alias.frame.subarray(0, alias.frame.length - alias.rawLength)
 		PAYLOAD_REFERENCE_MAGIC.copy(header)
 		header.writeUInt32BE(descriptor.length, 24)
-		return { ...alias, frame: Buffer.concat([header, descriptor]), referenceSaved: alternative.stored.length - descriptor.length }
+		return { ...alias, frame: Buffer.concat([header, descriptor]), referenceSaved: alternative.stored.length - descriptor.length, delta }
 	}
 
 	static _countRecord(context, encoded) {
@@ -1602,7 +1640,7 @@ class TapeStore {
 				deduplicated_bytes: context.deduplicatedBytes, dedupe_index_entries: context.dedupe.map.size,
 				dedupe_index_limit_reached: context.dedupe.maxEntries > 0 && context.dedupe.map.size >= context.dedupe.maxEntries,
 				dedupe_skipped_large_records: context.dedupe.skippedLargeRecords,
-				duplicate_records: context.duplicateRecords, reference_saved_bytes: context.referenceSavedBytes,
+				duplicate_records: context.duplicateRecords, delta_records: context.deltaRecords, reference_saved_bytes: context.referenceSavedBytes,
 			}
 			success = true
 			return result
@@ -2319,11 +2357,7 @@ class TapeStore {
 	}
 
 	_getPageFrame(meta) {
-		let page = this.pageCache.get(meta.frameOffset)
-		if (page) this.pageCache.delete(meta.frameOffset)
-		else page = this._readPage(meta.frameOffset, meta.frameLength)
-		this.pageCache.set(meta.frameOffset, page)
-		if (this.pageCache.size > this.pageCacheLimit) this.pageCache.delete(this.pageCache.keys().next().value)
+		const page = this._cachedPage(meta.frameOffset, meta.frameLength)
 		if (page.byOffset) {
 			const record = page.byOffset.get(meta.pageOffset)
 			if (!record || record.rawLength !== meta.pageLength) throw new Error('record range is outside its directory page')
@@ -2333,6 +2367,15 @@ class TapeStore {
 		if (!Number.isSafeInteger(meta.pageOffset) || !Number.isSafeInteger(meta.pageLength) || meta.pageOffset < 0 ||
 			meta.pageLength < headerBytes || meta.pageOffset + meta.pageLength > raw.length) throw new Error('record range is outside its packed page')
 		return { frame: raw.subarray(meta.pageOffset, meta.pageOffset + meta.pageLength), headerBytes }
+	}
+
+	_cachedPage(offset, length) {
+		let page = this.pageCache.get(offset)
+		if (page) this.pageCache.delete(offset)
+		else page = this._readPage(offset, length)
+		this.pageCache.set(offset, page)
+		if (this.pageCache.size > this.pageCacheLimit) this.pageCache.delete(this.pageCache.keys().next().value)
+		return page
 	}
 
 	_primePages() {
@@ -2588,7 +2631,7 @@ class TapeStore {
 		if ((frame[5] & 3) === 3 && !this.dictionary) this._loadDictionary()
 		const readBlock = (offset, length) => this._readDedupeBlock(offset, length)
 		const readPayload = frame.subarray(0, 4).equals(PAYLOAD_REFERENCE_MAGIC) ? (offset, length, pageOffset) => {
-			if (pageOffset >= 0) return pagePayload(this._readPage(offset, length), pageOffset)
+			if (pageOffset >= 0) return pagePayload(this._cachedPage(offset, length), pageOffset)
 			const source = this._readRange(offset, length)
 			if (!source.subarray(0, 4).equals(FRAME_MAGIC) || source[5] & 4) throw new Error('payload reference target is not a canonical record')
 			if ((source[5] & 3) === 3 && !this.dictionary) this._loadDictionary()
@@ -2666,9 +2709,16 @@ class TapeStore {
 		const current = fs.statSync(this.filePath)
 		const opened = fs.fstatSync(this.fd)
 		const changed = () => new Error('tape changed since it was opened')
-		if (current.dev === opened.dev && current.ino === opened.ino && current.size === (this.openSize ?? 0) &&
+		const sameFile = current.dev === opened.dev && current.ino === opened.ino
+		if (sameFile && current.size === (this.openSize ?? 0) &&
 			(this.openMtime === undefined || current.mtimeMs === this.openMtime)) return
 		if (!allowRecovery) throw changed()
+		const transaction = sameFile && this._maintenanceTail(current.size)
+		if (transaction) {
+			this._finishMaintenance(transaction)
+			this._reload()
+			return
+		}
 		// Compaction can use fresh physical row positions when the logical tape is identical.
 		const previous = this.segments || [this]
 		this._reload(reopened => {
@@ -2698,7 +2748,7 @@ class TapeStore {
 			const start = this.openSize ?? 0
 			const segmentId = (Number(this.generation) + 1) & 0xffff
 			try {
-				const result = TapeStore._writeTape(temp, records, { ...this.options, deduplicateRecords: false, extraDirectories: [], segmentId, redundancy: this._redundant() }, this.rowLayout)
+				const result = TapeStore._writeTape(temp, records, { ...this.options, deduplicateRecords: false, deltaRecords: false, extraDirectories: [], segmentId, redundancy: this._redundant() }, this.rowLayout)
 				checkTapeSize(this.options, start + result.tape_bytes)
 				const input = fs.openSync(temp, 'r')
 				try {
@@ -2837,6 +2887,8 @@ class TapeStore {
 		const effective = { ...settings.desired, ...options }
 		const applied = settings.pending && first === 0 && Object.keys(settings.desired).every(key => effective[key] === settings.desired[key])
 		const directories = this.indexEntries.filter(item => item.kind === 'directory' && (item.segment ?? 0) >= first).map(item => item.path)
+		let segmentId = (Number(this.generation) + 1) & 0xffff
+		if (segmentId === parts[first - 1]?.info.archiveId) segmentId = (segmentId + 1) & 0xffff
 		const store = this
 		function* records() {
 			let count = 0
@@ -2865,7 +2917,7 @@ class TapeStore {
 		const redoFile = temp + '.redo.tmp'
 		const sealFile = temp + '.seal.tmp'
 		try {
-			const result = TapeStore._writeTape(temp, records(), { ...this.options, ...effective, extraDirectories: directories, maxTapeBytes: regionLimit,
+			const result = TapeStore._writeTape(temp, records(), { ...this.options, ...effective, extraDirectories: directories, maxTapeBytes: regionLimit, segmentId,
 				maxSourceSpoolBytes: regionLimit }, this.rowLayout)
 			if (result.tape_bytes > oldBytes) return { ...unchanged, deferred: 'optimized region would expand' }
 			if (result.tape_bytes === oldBytes && parts.length - first === 1 && !repair.missing_rows && !applied && !options.force) return unchanged
@@ -2908,6 +2960,8 @@ class TapeStore {
 				if (phase === 'stage') {
 					const tx = this._maintenanceTail(offset)
 					if (!tx || sha256(this._readJournal(tx.start, tx.end, tx.redo)) !== marker) throw new Error('maintenance redo failed on-tape verification')
+					if (regionDigest(this.fd, start, size) !== header.subarray(12, 44).toString('hex')) throw new Error('maintenance source changed while staging')
+					options.progress?.({ phase: 'verified', bytes: offset - size, total: growth })
 				}
 			}
 			const transaction = this._maintenanceTail(offset)
