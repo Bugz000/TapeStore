@@ -6,8 +6,8 @@ const { TapeStore } = require('./tape-store')
 
 const HELP = `Usage: node tape-cli.js <command> <tape> [arguments]
 
-  create <tape>                         Create an empty tape
-  pack <tape> <directory>                Archive a directory
+  create <tape> [--no-parity]           Create an empty tape
+  pack <tape> <directory> [--no-parity] Archive a directory
   ls <tape> [directory] [after]          List up to 1,000 entries
   stat <tape> <path>                     Show indexed metadata
   info <tape>                            Show tape and segment counts
@@ -23,8 +23,8 @@ const HELP = `Usage: node tape-cli.js <command> <tape> [arguments]
   compact <tape>                         Repack live files and keep a backup
   preview <tape> [rows]                  Print the first Braille rows
 
-A damaged but readable tape is reported as repairable. Verification exits
-with status 2 when recovery fails.`
+Parity is on by default. --no-parity keeps integrity checks and omits payload
+recovery. Verification exits with status 2 when data cannot be read.`
 
 function json(value) { console.log(JSON.stringify(value, null, 2)) }
 
@@ -35,8 +35,13 @@ function requireArgs(args, count) {
 async function run([command, file, ...args]) {
 	if (!command || command === '--help' || command === '-h') { console.log(HELP); return }
 	if (!file) throw new Error('missing tape path; run with --help')
-	if (command === 'create') { json(TapeStore.bulkLoad(file, [])); return }
-	if (command === 'pack') { requireArgs(args, 1); json(await TapeStore.ingestDirectory(args[0], file)); return }
+	if (command === 'create' || command === 'pack') {
+		const options = { redundancy: !args.includes('--no-parity') }
+		const inputs = args.filter(arg => arg !== '--no-parity')
+		if (command === 'create') json(TapeStore.bulkLoad(file, [], options))
+		else { requireArgs(inputs, 1); json(await TapeStore.ingestDirectory(inputs[0], file, options)) }
+		return
+	}
 	if (command === 'preview') {
 		const count = Number(args[0] ?? 6)
 		if (!Number.isInteger(count) || count < 1 || count > 200) throw new Error('preview row count must be between 1 and 200')

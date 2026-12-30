@@ -35,6 +35,8 @@ const DEDUPE_BLOCK_BYTES = 128
 const DEFAULT_DEDUPE_INDEX_ENTRIES = 500000
 const GROUP_BYTES = DATA_SHARDS * TAPE_SYMBOL_BYTES
 const ROW_DATA_BYTES = 2 * TAPE_SYMBOL_BYTES
+const NO_PARITY_ROW_BYTES = 3 * TAPE_SYMBOL_BYTES
+const NO_PARITY_FLAG = 0x80000000
 const WINDOW_GROUPS = 16
 const ROW_WINDOW_BYTES = WINDOW_GROUPS * PARITY_SHARDS * TAPE_ROW_BYTES
 
@@ -556,16 +558,16 @@ class TapeStore {
 		this.stats = { rows: 0, damaged_cells: 0, repaired_groups: 0, parity_bytes_written: 0 }
 	}
 
-	static _makeMeta(archiveId, group, rowPosition, sourceLength, indexOffset, firstData, secondData, parity) {
+	static _makeMeta(archiveId, group, rowPosition, sourceLength, indexOffset, firstData, secondData, thirdCell, redundant = true) {
 		const meta = Buffer.alloc(ROW_METADATA_BYTES)
 		meta[0] = TAPE_FORMAT_VERSION << 4 | rowPosition
 		meta.writeUInt16BE(archiveId, 1)
-		meta.writeUInt32BE(group, 3)
+		meta.writeUInt32BE(group + (redundant ? 0 : NO_PARITY_FLAG), 3)
 		meta.writeUIntBE(sourceLength, 7, 5)
 		meta.writeUInt32BE(sourceLength - indexOffset, 12)
 		meta.writeUInt32BE(crc32(firstData), 16)
 		meta.writeUInt32BE(crc32(secondData), 20)
-		meta.writeUInt32BE(crc32(parity), 24)
+		meta.writeUInt32BE(crc32(thirdCell), 24)
 		meta.writeUInt32BE(crc32(meta.subarray(0, 28)), 28)
 		return meta
 	}
@@ -580,15 +582,20 @@ class TapeStore {
 		}
 		if (metadata[0] >>> 4 !== TAPE_FORMAT_VERSION || crc32(metadata.subarray(0, 28)) !== metadata.readUInt32BE(28)) return null
 		const archiveId = metadata.readUInt16BE(1)
-		const group = metadata.readUInt32BE(3)
+		const groupMarker = metadata.readUInt32BE(3)
+		const redundant = groupMarker < NO_PARITY_FLAG
+		const group = groupMarker % NO_PARITY_FLAG
+		const rowDataBytes = redundant ? ROW_DATA_BYTES : NO_PARITY_ROW_BYTES
+		const groupBytes = redundant ? GROUP_BYTES : NO_PARITY_ROW_BYTES * PARITY_SHARDS
 		const rowPosition = metadata[0] & 15
 		const sourceLength = metadata.readUIntBE(7, 5)
-		const groupCount = Math.ceil(sourceLength / GROUP_BYTES)
+		const groupCount = Math.ceil(sourceLength / groupBytes)
 		const indexLength = metadata.readUInt32BE(12)
 		const indexOffset = sourceLength - indexLength
 		if (group >= groupCount || indexLength < 44 || indexOffset < 0) return null
 		return {
-			archiveId, group, rowPosition, groupCount, sourceLength, indexOffset, rowSequence: rowSequence(group, rowPosition, groupCount),
+			archiveId, group, rowPosition, groupCount, sourceLength, indexOffset, redundant, rowDataBytes, groupBytes,
+			rowSequence: rowSequence(group, rowPosition, groupCount),
 			cellHashes: [metadata.readUInt32BE(16), metadata.readUInt32BE(20), metadata.readUInt32BE(24)],
 			fileOffset,
 		}
@@ -611,15 +618,15 @@ class TapeStore {
 			TapeStore._decodeCell(row, 0, meta.cellHashes[0]),
 			TapeStore._decodeCell(row, TAPE_SYMBOL_BYTES, meta.cellHashes[1]),
 		]
-		if (checkParity) meta.parity = TapeStore._decodeCell(row, 2 * TAPE_SYMBOL_BYTES, meta.cellHashes[2])
+		if (!meta.redundant || checkParity) meta.thirdCell = TapeStore._decodeCell(row, 2 * TAPE_SYMBOL_BYTES, meta.cellHashes[2])
 		return meta
 	}
 
-	static _rowBuffer(archiveId, group, rowPosition, sourceLength, indexOffset, firstData, secondData, parity) {
-		const metadata = TapeStore._makeMeta(archiveId, group, rowPosition, sourceLength, indexOffset, firstData, secondData, parity)
+	static _rowBuffer(archiveId, group, rowPosition, sourceLength, indexOffset, firstData, secondData, thirdCell, redundant = true) {
+		const metadata = TapeStore._makeMeta(archiveId, group, rowPosition, sourceLength, indexOffset, firstData, secondData, thirdCell, redundant)
 		const row = Buffer.allocUnsafe(TAPE_ROW_BYTES)
 		let offset = 0
-		for (const bytes of [firstData, secondData, parity, metadata]) for (const value of bytes) {
+		for (const bytes of [firstData, secondData, thirdCell, metadata]) for (const value of bytes) {
 			row[offset++] = 0xe2
 			row[offset++] = 0xa0 | (value >> 6)
 			row[offset++] = 0x80 | (value & 63)
@@ -815,8 +822,10 @@ class TapeStore {
 			const sourceLength = context.frameOffset + indexBlock.length
 			if (sourceLength > MAX_SOURCE_BYTES || indexBlock.length > 0xffffffff) throw new Error('tape exceeds v9 format limits')
 			writeAll(context.sourceFd, indexBlock, context.frameOffset)
-			const groupCount = Math.max(1, Math.ceil(sourceLength / (TAPE_SYMBOL_BYTES * DATA_SHARDS)))
-			const sourceCells = groupCount * DATA_SHARDS
+			const redundant = options.redundancy !== false
+			const cellsPerRow = redundant ? 2 : 3
+			const groupBytes = cellsPerRow * TAPE_SYMBOL_BYTES * PARITY_SHARDS
+			const groupCount = Math.max(1, Math.ceil(sourceLength / groupBytes))
 			const rowCount = groupCount * PARITY_SHARDS
 			const rowDataBytes = rowCount * TAPE_ROW_BYTES
 			const tapeBytes = rowDataBytes
@@ -827,19 +836,20 @@ class TapeStore {
 			const archiveId = options.segmentId ?? crypto.randomBytes(2).readUInt16BE(0)
 			const rotation = Math.floor(groupCount / 2)
 			const window = Buffer.allocUnsafe(ROW_WINDOW_BYTES)
-			const groupSource = Buffer.alloc(GROUP_BYTES)
+			const groupSource = Buffer.alloc(groupBytes)
 			for (let first = 0; first < groupCount; first += WINDOW_GROUPS) {
 				const count = Math.min(WINDOW_GROUPS, groupCount - first)
 				for (let i = 0; i < count; i++) {
 					const group = (first + i + groupCount - rotation) % groupCount
-					const sourceOffset = group * GROUP_BYTES
-					const wanted = Math.min(GROUP_BYTES, sourceLength - sourceOffset)
+					const sourceOffset = group * groupBytes
+					const wanted = Math.min(groupBytes, sourceLength - sourceOffset)
 					if (readInto(context.sourceFd, groupSource, wanted, sourceOffset) !== wanted) throw new Error('tape source spool was truncated')
 					groupSource.fill(0, wanted)
-					const data = Array.from({ length: DATA_SHARDS }, (_, cell) => groupSource.subarray(cell * TAPE_SYMBOL_BYTES, (cell + 1) * TAPE_SYMBOL_BYTES))
-					const parity = makeParity(data, TAPE_SYMBOL_BYTES)
+					const data = Array.from({ length: cellsPerRow * PARITY_SHARDS }, (_, cell) => groupSource.subarray(cell * TAPE_SYMBOL_BYTES, (cell + 1) * TAPE_SYMBOL_BYTES))
+					const parity = redundant ? makeParity(data, TAPE_SYMBOL_BYTES) : null
 					for (let stripe = 0; stripe < PARITY_SHARDS; stripe++) {
-						TapeStore._rowBuffer(archiveId, group, stripe, sourceLength, indexOffset, data[stripe * 2], data[stripe * 2 + 1], parity[stripe])
+						const cell = stripe * cellsPerRow
+						TapeStore._rowBuffer(archiveId, group, stripe, sourceLength, indexOffset, data[cell], data[cell + 1], redundant ? parity[stripe] : data[cell + 2], redundant)
 							.copy(window, (stripe * count + i) * TAPE_ROW_BYTES)
 					}
 				}
@@ -856,7 +866,7 @@ class TapeStore {
 				frame_metadata_bytes: context.frameMetadataBytes, packed_index_bytes: indexBlock.length, dictionary_bytes: context.dictionaryBytes,
 				packed_payload_bytes: indexOffset - context.standaloneMetadataBytes - context.dictionaryBytes - context.pagesWritten * FRAME_HEADER_BYTES,
 				pages: context.pagesWritten, page_raw_bytes: context.pageRawBytes, page_packed_bytes: context.pagePackedBytes,
-				parity_bytes: sourceCells * TAPE_SYMBOL_BYTES / 2, format_version: TAPE_FORMAT_VERSION,
+				redundancy: redundant ? 'reed-solomon' : 'none', parity_bytes: redundant ? groupCount * PARITY_SHARDS * TAPE_SYMBOL_BYTES : 0, format_version: TAPE_FORMAT_VERSION,
 				dedupe_blocks_seen: context.dedupeBlocksSeen, deduplicated_blocks: context.deduplicatedBlocks,
 				deduplicated_bytes: context.deduplicatedBytes, dedupe_index_entries: context.dedupe.map.size,
 				dedupe_index_limit_reached: context.dedupe.maxEntries > 0 && context.dedupe.map.size >= context.dedupe.maxEntries,
@@ -976,14 +986,14 @@ class TapeStore {
 	}
 
 	_sameSegment(row, info = this.info) {
-		return row.archiveId === info.archiveId && row.sourceLength === info.sourceLength && row.indexOffset === info.indexOffset
+		return row.archiveId === info.archiveId && row.sourceLength === info.sourceLength && row.indexOffset === info.indexOffset && row.redundant === info.redundant
 	}
 
 	_initRows(meta) {
-		const { archiveId, groupCount, sourceLength, indexOffset } = meta
+		const { archiveId, groupCount, sourceLength, indexOffset, redundant, rowDataBytes, groupBytes } = meta
 		const rows = groupCount * PARITY_SHARDS
 		if (!Number.isSafeInteger(rows) || rows > (this.options.maxRows ?? Infinity)) throw new Error('tape row count exceeds maxRows')
-		this.info = { archiveId, groupCount, sourceLength, indexOffset }
+		this.info = { archiveId, groupCount, sourceLength, indexOffset, redundant, rowDataBytes, groupBytes }
 		this.rows = { length: rows, runs: [], reordered: new Map() }
 		this.generation = BigInt(archiveId)
 		this.rootOffset = indexOffset
@@ -1024,10 +1034,10 @@ class TapeStore {
 		let lastRun = null
 		this._walkPhysicalRows((_, meta) => {
 			if (!info) {
-				info = { archiveId: meta.archiveId, groupCount: meta.groupCount, sourceLength: meta.sourceLength, indexOffset: meta.indexOffset }
 				this._initRows(meta)
+				info = this.info
 			}
-			if (meta.archiveId !== info.archiveId || meta.sourceLength !== info.sourceLength || meta.indexOffset !== info.indexOffset) return
+			if (!this._sameSegment(meta, info)) return
 			const { rowSequence, fileOffset } = meta
 			if (lastRun && rowSequence <= lastRun.last) {
 				if (this._rowOffset(rowSequence) >= 0) return
@@ -1094,7 +1104,9 @@ class TapeStore {
 	}
 
 	_readGroup(group, report, checkParity = false) {
-		const physical = physicalGroup(group, this.info.groupCount)
+		const { redundant, groupCount, groupBytes } = this.info
+		const cellsPerRow = redundant ? 2 : 3
+		const physical = physicalGroup(group, groupCount)
 		const first = Math.floor(physical / WINDOW_GROUPS) * WINDOW_GROUPS
 		const window = this._loadWindow(first)
 		const shards = new Array(TOTAL_SHARDS)
@@ -1118,34 +1130,41 @@ class TapeStore {
 				continue
 			}
 			present++
-			shards[stripe * 2] = row.data[0]
-			shards[stripe * 2 + 1] = row.data[1]
-			shards[DATA_SHARDS + stripe] = row.parity
+			shards[stripe * cellsPerRow] = row.data[0]
+			shards[stripe * cellsPerRow + 1] = row.data[1]
+			shards[redundant ? DATA_SHARDS + stripe : stripe * cellsPerRow + 2] = row.thirdCell
 		}
 		const bad = []
 		if (report.present_rows !== undefined) report.present_rows += present
-		for (let i = 0; i < (checkParity ? TOTAL_SHARDS : DATA_SHARDS); i++) if (!shards[i]) bad.push(i)
+		const targetCells = redundant && !checkParity ? DATA_SHARDS : TOTAL_SHARDS
+		for (let i = 0; i < targetCells; i++) if (!shards[i]) bad.push(i)
+		if (bad.length && !redundant) {
+			report.damaged_cells += bad.length
+			report.unrecoverable_groups++
+			throw new Error('group ' + group + ' has ' + bad.length + ' invalid data cells and no recovery parity')
+		}
 		if (bad.length && !checkParity) return this._readGroup(group, report, true)
 		if (bad.length && !repairGroup(group, shards, bad, report)) throw new Error(report.error)
-		return Buffer.concat(shards.slice(0, DATA_SHARDS), GROUP_BYTES)
+		return Buffer.concat(redundant ? shards.slice(0, DATA_SHARDS) : shards, groupBytes)
 	}
 
 	_readRange(offset, length) {
 		const end = offset + length
+		const { groupBytes } = this.info
 		if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length) || offset < 0 || length < 0 || end > this.info.sourceLength) throw new Error('tape source range is out of bounds')
 		const output = Buffer.allocUnsafe(length)
 		const cache = this.groupCache ??= new Map()
 		const report = { damaged_cells: 0, repaired_groups: 0, unrecoverable_groups: 0 }
 		for (let position = offset; position < end;) {
-			const group = Math.floor(position / GROUP_BYTES)
-			const withinGroup = position % GROUP_BYTES
+			const group = Math.floor(position / groupBytes)
+			const withinGroup = position % groupBytes
 			let data = cache.get(group)
 			if (!data) {
 				data = this._readGroup(group, report)
 				cache.set(group, data)
 				if (cache.size > 256) cache.delete(cache.keys().next().value)
 			}
-			const count = Math.min(end - position, GROUP_BYTES - withinGroup)
+			const count = Math.min(end - position, groupBytes - withinGroup)
 			data.copy(output, position - offset, withinGroup, withinGroup + count)
 			position += count
 		}
@@ -1157,14 +1176,14 @@ class TapeStore {
 		for (let group = 0; group < groupLimit; group++) {
 			const data = this._readGroup(group, report, Boolean(options))
 			if ((group + 1) % every === 0 || group + 1 === groupLimit) {
-				options?.progress?.({ phase: 'verify-parity', groups: group + 1, total_groups: groupLimit })
+				options?.progress?.({ phase: this.info.redundant ? 'verify-parity' : 'verify-cells', groups: group + 1, total_groups: groupLimit })
 			}
 			yield data
 		}
 	}
 
 	*_scanFrames(report = { damaged_cells: 0, repaired_groups: 0, unrecoverable_groups: 0 }, verifyOptions) {
-		const limit = verifyOptions ? this.info.groupCount : Math.ceil(this.info.indexOffset / GROUP_BYTES)
+		const limit = verifyOptions ? this.info.groupCount : Math.ceil(this.info.indexOffset / this.info.groupBytes)
 		const batches = this._sourceBatches(report, verifyOptions, limit)
 		let batch = Buffer.alloc(0)
 		let used = 0
@@ -1297,9 +1316,15 @@ class TapeStore {
 	describe() {
 		this.assertOpen()
 		const parts = this.segments || [this]
+		const modes = new Set(parts.map(part => part._redundant() ? 'reed-solomon' : 'none'))
 		return { format_version: this.formatVersion, tape_bytes: this.openSize || 0, row_glyphs: TAPE_ROW_CHARS,
+			redundancy: modes.size === 1 ? modes.values().next().value : 'mixed',
 			segments: this.info || this.segments ? parts.length : 0, rows: parts.reduce((count, part) => count + (part.rows?.length || 0), 0),
 			records: this.indexEntries.filter(item => item.kind === 'record').length }
+	}
+
+	_redundant() {
+		return (this.segments?.at(-1)?.info ?? this.info)?.redundant ?? (this.options.redundancy !== false)
 	}
 
 	_cacheDedupeBlock(offset, value) {
@@ -1393,12 +1418,13 @@ class TapeStore {
 
 	_readAlignedBytes(offset, length) {
 		const output = Buffer.allocUnsafe(length)
+		const { groupBytes, rowDataBytes, groupCount } = this.info
 		let currentFirst = -1
 		let window
 		for (let written = 0; written < length;) {
 			const position = offset + written
-			const group = Math.floor(position / GROUP_BYTES)
-			const physical = physicalGroup(group, this.info.groupCount)
+			const group = Math.floor(position / groupBytes)
+			const physical = physicalGroup(group, groupCount)
 			const first = Math.floor(physical / WINDOW_GROUPS) * WINDOW_GROUPS
 			if (first !== currentFirst) {
 				window = this._loadWindow(first)
@@ -1412,10 +1438,10 @@ class TapeStore {
 				if (!window.symbols) return null
 				currentFirst = first
 			}
-			const stripe = Math.floor(position % GROUP_BYTES / ROW_DATA_BYTES)
+			const stripe = Math.floor(position % groupBytes / rowDataBytes)
 			const row = (stripe * window.count + physical - first) * ROW_DECODED_BYTES
-			const within = position % ROW_DATA_BYTES
-			const count = Math.min(length - written, ROW_DATA_BYTES - within)
+			const within = position % rowDataBytes
+			const count = Math.min(length - written, rowDataBytes - within)
 			window.symbols.copy(output, written, row + within, row + within + count)
 			written += count
 		}
@@ -1486,7 +1512,8 @@ class TapeStore {
 			return { ...segments.reduce((total, part) => {
 				for (const key of ['rows', 'missing_rows', 'damaged_cells', 'repaired_groups', 'unrecoverable_groups', 'verified_records']) total[key] = (total[key] || 0) + (part[key] || 0)
 				return total
-			}, {}), repairable: segments.every(part => part.repairable), segments }
+			}, {}), redundancy: this.describe().redundancy, payload_recovery: segments.every(part => part.payload_recovery),
+				repairable: segments.every(part => part.repairable), segments }
 		}
 		const report = { present_rows: 0, damaged_cells: 0, repaired_groups: 0, unrecoverable_groups: 0, verified_records: 0 }
 		try {
@@ -1513,6 +1540,7 @@ class TapeStore {
 		this.stats.damaged_cells = report.damaged_cells
 		this.stats.repaired_groups = report.repaired_groups
 		return { rows: this.rows.length, missing_rows: report.error ? null : this.rows.length - report.present_rows,
+			redundancy: this.info.redundant ? 'reed-solomon' : 'none', payload_recovery: this.info.redundant,
 			physical_byte_delta: this.end - this.start - this.rows.length * TAPE_ROW_BYTES, ...report, repairable: !report.error }
 	}
 
@@ -1554,7 +1582,7 @@ class TapeStore {
 	_replaceLocked(records, extraDirectories) {
 		const temp = this.filePath + '.rewrite-' + process.pid + '-' + crypto.randomBytes(4).toString('hex')
 		const backup = this.filePath + '.previous-' + Date.now()
-		const result = TapeStore._writeTape(temp, records, Object.assign({}, this.options, { extraDirectories }))
+		const result = TapeStore._writeTape(temp, records, { ...this.options, extraDirectories, redundancy: this._redundant() })
 		fs.closeSync(this.fd)
 		this.closed = true
 		try {
@@ -1613,7 +1641,7 @@ class TapeStore {
 			const start = this.openSize ?? 0
 			const segmentId = (Number(this.generation) + 1) & 0xffff
 			try {
-				const result = TapeStore._writeTape(temp, records, { ...this.options, extraDirectories: [], segmentId })
+				const result = TapeStore._writeTape(temp, records, { ...this.options, extraDirectories: [], segmentId, redundancy: this._redundant() })
 				checkTapeSize(this.options, start + result.tape_bytes)
 				const input = fs.openSync(temp, 'r')
 				try {
