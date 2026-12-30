@@ -18,18 +18,18 @@ The browser workspace prints its address, normally `http://127.0.0.1:8787/`. Ope
 
 ## Benchmark summary
 
-Across three real dataset slices of 2,000 files each, the default tape with parity read **2.17× as many files per second**, packed **4.16× as many files per second** as buffered raw writes, and used **29% less modeled disk allocation**. Packing includes the final tape flush. The full random pass includes tape open and page preparation.
+Across three real dataset slices of 2,000 files each, the default tape with parity read **2.38× as many files per second**, packed **2.10× as many files per second** as buffered raw writes, and used **41% less modeled disk allocation**. Packing includes the final tape flush. The full random pass includes tape open and page preparation.
 
 | Average on the real dataset | Raw files | Default tape with parity | Default tape without parity |
 | --- | ---: | ---: | ---: |
-| Sequential read, files/s | 4,714 | 10,238 | 10,988 |
-| Random pass including open | 416 ms | 218 ms | 192 ms |
-| Mean of the three seek p95s | 0.341 ms | 0.062 ms | 0.051 ms |
-| Modeled 4 KiB allocation per 2,000 files | 8.19 MB | 5.80 MB | 3.87 MB |
-| Write 2,000 files | 3.10 s buffered / 22.57 s flushed | 0.75 s flushed | 0.50 s flushed |
-| Aggregate improvement score | IM+0 | IM+75 | IM+122 |
+| Sequential read, files/s | 4,887 | 11,645 | 12,252 |
+| Random pass including open | 402 ms | 195 ms | 172 ms |
+| Mean of the three seek p95s | 0.308 ms | 0.044 ms | 0.045 ms |
+| Modeled 4 KiB allocation per 2,000 files | 8.19 MB | 4.84 MB | 3.23 MB |
+| Write 2,000 files | 1.50 s buffered / 21.27 s flushed | 0.72 s flushed | 0.56 s flushed |
+| Aggregate improvement score | IM+0 | IM+101 | IM+152 |
 
-Across all 84 tape configurations, including the uncompressed controls, sequential reads averaged 2.41× and writes averaged 1.76× the buffered raw-file rates. The mix used 9.8% more space and took 9.1% longer for the full random pass. With the default protected tape, synthetic tiny text used 95% less space and read 8.5× faster. Identical binary files used 79% less space and read 4.4× faster. Distinct pseudorandom binary files used 59% more space and took 1.9× as long for the full random pass.
+Across all 84 benchmark cases, including the uncompressed controls, sequential reads averaged 3.01× and writes averaged 2.27× the buffered raw-file rates. The mix used 6.8% more space and took 25% longer for the full random pass. With the default protected tape, synthetic tiny text used 98.9% less space and read 13.5× as many files per second. Identical binary files used 80.4% less space and read 4.23× as many files per second. Distinct pseudorandom binary files used 58.1% more space and took 1.78× as long for the full random pass.
 
 The figures describe the tested file workloads on one machine. Raw allocation assumes 4 KiB blocks. The results do not measure SQL, HTTP, NDJSON, or Parquet workloads. See the [box-drawn summary](tsv_summarised.tsv), [detailed TSV](evaluation.tsv), and [benchmark specification](quantify.md). Run `node tape-evaluate.js` to regenerate the 2,000-file comparisons, damage checks, and local Braille samples under `bench/v9-2000/`.
 

@@ -271,7 +271,7 @@ function checkPageRecovery(file, records, redundancy = true) {
 	const data = geometry(file)
 	const original = TapeStore.open(file, { readOnly: true })
 	const { groupBytes, rowDataBytes } = original.info
-	const indexed = records.map(record => ({ record, item: original.stat(record.path) })).find(({ item }) => item.pageOffset === 0 && item.frameOffset >= groupBytes)
+	const indexed = records.map(record => ({ record, item: original.stat(record.path) })).find(({ item }) => item?.pageOffset !== undefined && item.frameOffset >= groupBytes)
 	if (!indexed) { original.close(false); return null }
 	const group = Math.floor(indexed.item.frameOffset / groupBytes)
 	const within = indexed.item.frameOffset % groupBytes
