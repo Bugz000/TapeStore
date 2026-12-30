@@ -13,7 +13,10 @@ if (!command || !file) usage()
 let store
 try {
 	const readOnly = ['ls', 'stat', 'get', 'verify'].includes(command)
-	store = TapeStore.open(file, { readOnly })
+	if (command === 'rebuild-index') {
+		try { store = TapeStore.open(file, { readOnly }) }
+		catch { store = TapeStore.open(file, { readOnly, skipIndex: true }) }
+	} else store = TapeStore.open(file, { readOnly })
 	if (command === 'ls') {
 		const directory = process.argv[4] || ''
 		const after = process.argv[5] || ''

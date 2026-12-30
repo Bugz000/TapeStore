@@ -18,8 +18,9 @@ const TAPE_BOM_BYTES = 2
 const TAPE_ROW_BYTES = (TAPE_ROW_CHARS + 1) * 2
 const TAPE_NEWLINE = Buffer.from([0x0a, 0x00])
 const TAPE_BOM = Buffer.from([0xff, 0xfe])
-const TAPE_FORMAT_VERSION = 6
-const FRAME_FORMAT_VERSION = 6
+const TAPE_FORMAT_VERSION = 7
+const MAX_SOURCE_BYTES = 2 ** 40 - 1
+const FRAME_FORMAT_VERSION = 7
 const FRAME_BLOCK_REFERENCES = 0x80
 const FRAME_MAGIC = Buffer.from('TREC')
 const FRAME_HEADER_BYTES = 60
@@ -263,6 +264,18 @@ function indexPackedBlocks(packed, frameOffset, metadataLength, state) {
 	}
 }
 
+function decodeFramePath(frame) {
+	const idLength = frame.readUInt16BE(14)
+	const pathLength = frame.readUInt16BE(16)
+	const start = FRAME_HEADER_BYTES + idLength
+	const bytes = frame.subarray(start, start + pathLength)
+	if (!(frame[5] & 8)) return bytes.toString('utf8')
+	if (bytes.length < 34) throw new Error('compact path is truncated')
+	const prefixLength = bytes.readUInt16BE(0)
+	if (prefixLength + 34 > bytes.length) throw new Error('compact path prefix is invalid')
+	return bytes.toString('utf8', 2, 2 + prefixLength) + bytes.subarray(2 + prefixLength, 34 + prefixLength).toString('hex') + bytes.toString('utf8', 34 + prefixLength)
+}
+
 function encodeRecord(record, sequence, compressionLevel = 9, compressionMethod = 'brotli', dedupeState = null) {
 	const data = Buffer.isBuffer(record.value) ? record.value : Buffer.from(typeof record.value === 'string' ? record.value : JSON.stringify(record.value))
 	const id = Buffer.from(String(record.id == null ? record.path : record.id), 'utf8')
@@ -274,8 +287,16 @@ function encodeRecord(record, sequence, compressionLevel = 9, compressionMethod 
 	const typeCode = types.indexOf(contentType.toString('utf8')) + 1
 	const storedId = idIsPath ? Buffer.alloc(0) : id
 	const storedType = typeCode ? Buffer.alloc(0) : contentType
+	const hashPath = (!dedupeState || dedupeState.compactPaths !== false) && virtualPath.toString('utf8').match(/^(.*\/)?([0-9a-f]{64})(\.[a-zA-Z0-9_-]+)?$/)
+	let storedPath = virtualPath
+	if (hashPath) {
+		const prefix = Buffer.from(hashPath[1] || '', 'utf8')
+		const prefixLength = Buffer.alloc(2)
+		prefixLength.writeUInt16BE(prefix.length)
+		storedPath = Buffer.concat([prefixLength, prefix, Buffer.from(hashPath[2], 'hex'), Buffer.from(hashPath[3] || '', 'utf8')])
+	}
 	const packed = compressRaw(data, compressionLevel, compressionMethod)
-	const metadataLength = storedId.length + virtualPath.length + storedType.length
+	const metadataLength = storedId.length + storedPath.length + storedType.length
 	let stored = packed.stored
 	let usesBlockReferences = false
 	let deduplicatedBlocks = 0
@@ -334,15 +355,15 @@ function encodeRecord(record, sequence, compressionLevel = 9, compressionMethod 
 	const header = Buffer.alloc(60)
 	FRAME_MAGIC.copy(header, 0)
 	header.writeUInt8(FRAME_FORMAT_VERSION, 4)
-	header.writeUInt8(packed.codec | (usesBlockReferences ? FRAME_BLOCK_REFERENCES : 0) | (idIsPath ? 0x40 : 0) | (typeCode << 4), 5)
+	header.writeUInt8(packed.codec | (usesBlockReferences ? FRAME_BLOCK_REFERENCES : 0) | (idIsPath ? 0x40 : 0) | (typeCode << 4) | (hashPath ? 8 : 0), 5)
 	header.writeBigUInt64BE(BigInt(sequence), 6)
 	header.writeUInt16BE(storedId.length, 14)
-	header.writeUInt16BE(virtualPath.length, 16)
+	header.writeUInt16BE(storedPath.length, 16)
 	header.writeUInt16BE(storedType.length, 18)
 	header.writeUInt32BE(data.length, 20)
 	header.writeUInt32BE(stored.length, 24)
 	Buffer.from(sha256(data), 'hex').copy(header, 28)
-	const frame = Buffer.concat([header, storedId, virtualPath, storedType, stored])
+	const frame = Buffer.concat([header, storedId, storedPath, storedType, stored])
 	return { frame, data, id: id.toString('utf8'), path: virtualPath.toString('utf8'), contentType: contentType.toString('utf8'), sequence: Number(sequence), rawLength: data.length,
 		blocksSeen: Math.ceil(packed.stored.length / DEDUPE_BLOCK_BYTES), deduplicatedBlocks, deduplicatedBytes }
 }
@@ -352,7 +373,7 @@ function decodeRecord(frame, manifestItem, readBlock, cacheBlock) {
 	if (frame.readUInt8(4) !== FRAME_FORMAT_VERSION) throw new Error('unsupported record frame version')
 	const frameMode = frame.readUInt8(5)
 	const usesBlockReferences = Boolean(frameMode & FRAME_BLOCK_REFERENCES)
-	const codec = frameMode & 0x0f
+	const codec = frameMode & 0x07
 	const idIsPath = Boolean(frameMode & 0x40)
 	const typeCode = (frameMode >> 4) & 3
 	if (codec > 2) throw new Error('unsupported record compression codec')
@@ -365,7 +386,7 @@ function decodeRecord(frame, manifestItem, readBlock, cacheBlock) {
 	const expectedPayloadHash = frame.subarray(28, 60).toString('hex')
 	const bodyStart = 60 + idLength + pathLength + contentTypeLength
 	if (bodyStart + storedLength !== frame.length) throw new Error('record frame length is inconsistent')
-	const virtualPath = frame.toString('utf8', 60 + idLength, 60 + idLength + pathLength)
+	const virtualPath = decodeFramePath(frame)
 	if ((idIsPath && idLength) || (typeCode && contentTypeLength)) throw new Error('record metadata flags are inconsistent')
 	const id = idIsPath ? virtualPath : frame.toString('utf8', 60, 60 + idLength)
 	const contentType = typeCode ? ['application/octet-stream', 'text/plain; charset=utf-8', 'application/json'][typeCode - 1] : frame.toString('utf8', 60 + idLength + pathLength, bodyStart)
@@ -465,8 +486,8 @@ class TapeStore {
 	static _makeMeta(archiveId, group, rowPosition, sourceLength, indexOffset, firstData, secondData, parity) {
 		const meta = Buffer.alloc(ROW_METADATA_BYTES)
 		meta[0] = TAPE_FORMAT_VERSION << 4 | rowPosition
-		meta.writeUIntBE(archiveId, 1, 3)
-		meta.writeUIntBE(group, 4, 3)
+		meta.writeUInt16BE(archiveId, 1)
+		meta.writeUInt32BE(group, 3)
 		meta.writeUIntBE(sourceLength, 7, 5)
 		meta.writeUInt32BE(sourceLength - indexOffset, 12)
 		crypto.createHash('sha256').update(firstData).digest().copy(meta, 16, 0, 4)
@@ -486,15 +507,15 @@ class TapeStore {
 			metadata[index] = value
 		}
 		if (metadata[0] >>> 4 !== TAPE_FORMAT_VERSION || crc32(metadata.subarray(0, 28)) !== metadata.readUInt32BE(28)) return null
-		const archiveId = metadata.readUIntBE(1, 3)
-		const group = metadata.readUIntBE(4, 3)
+		const archiveId = metadata.readUInt16BE(1)
+		const group = metadata.readUInt32BE(3)
 		const rowPosition = metadata[0] & 15
 		const sourceLength = metadata.readUIntBE(7, 5)
 		const groupCount = Math.ceil(sourceLength / GROUP_BYTES)
 		const indexLength = metadata.readUInt32BE(12)
 		const indexOffset = sourceLength - indexLength
 		const rowSequence = rowPosition * groupCount + group
-		if (groupCount > 0x1000000 || group >= groupCount || indexLength < 44 || indexOffset < 0) return null
+		if (group >= groupCount || indexLength < 44 || indexOffset < 0) return null
 		return {
 			archiveId, group, rowPosition, groupCount, sourceLength, indexOffset, rowSequence,
 			cellHashes: [metadata.subarray(16, 20), metadata.subarray(20, 24), metadata.subarray(24, 28)],
@@ -546,7 +567,7 @@ class TapeStore {
 			fs.rmSync(sourceSpool, { force: true })
 			throw new Error('dedupe limits must be nonnegative safe integers')
 		}
-		const dedupe = { map: new Map(), maxEntries: maxDedupeEntries, maxRecordBytes: maxDedupeRecordBytes, maxBackrefBytes, frameOffset: 0, skippedLargeRecords: 0 }
+		const dedupe = { map: new Map(), maxEntries: maxDedupeEntries, maxRecordBytes: maxDedupeRecordBytes, maxBackrefBytes, compactPaths: options.compactPaths !== false, frameOffset: 0, skippedLargeRecords: 0 }
 		return { absolute, sourceSpool, sourceFd, options, entries: [], frameOffset: 0, sequence: 0, rawBytes: 0, recordCount: 0, previousPath: null,
 			dedupe, dedupeBlocksSeen: 0, deduplicatedBlocks: 0, deduplicatedBytes: 0 }
 	}
@@ -602,17 +623,17 @@ class TapeStore {
 			const indexRaw = Buffer.from(JSON.stringify(context.entries), 'utf8')
 			const packedIndex = zlib.deflateRawSync(indexRaw, { level: options.indexCompressionLevel == null ? 6 : options.indexCompressionLevel })
 			const indexHeader = Buffer.alloc(44)
-			Buffer.from('IDX6').copy(indexHeader, 0)
+			Buffer.from('IDX7').copy(indexHeader, 0)
 			indexHeader.writeUInt32BE(indexRaw.length, 4)
 			indexHeader.writeUInt32BE(packedIndex.length, 8)
 			Buffer.from(sha256(indexRaw), 'hex').copy(indexHeader, 12)
 			const indexBlock = Buffer.concat([indexHeader, packedIndex])
 			const sourceLength = context.frameOffset + indexBlock.length
+			if (sourceLength > MAX_SOURCE_BYTES || indexBlock.length > 0xffffffff) throw new Error('tape exceeds v7 format limits')
 			writeAll(context.sourceFd, indexBlock, context.frameOffset)
 			const groupCount = Math.max(1, Math.ceil(sourceLength / (TAPE_SYMBOL_BYTES * DATA_SHARDS)))
 			const sourceCells = groupCount * DATA_SHARDS
 			const rowCount = groupCount * PARITY_SHARDS
-			if (groupCount > 0x1000000 || indexBlock.length > 0xffffffff) throw new Error('tape exceeds v6 format limits')
 			const rowDataBytes = rowCount * TAPE_ROW_BYTES
 			const tapeBytes = rowDataBytes + TAPE_BOM_BYTES
 			checkTapeSize(options, tapeBytes)
@@ -623,7 +644,7 @@ class TapeStore {
 			writeAll(outputFd, TAPE_BOM, 0)
 			for (const spoolPath of spoolPaths) spoolFds.push(fs.openSync(spoolPath, 'wx+'))
 			const groupSize = DATA_SHARDS * TAPE_SYMBOL_BYTES
-			const archiveId = crypto.randomBytes(3).readUIntBE(0, 3)
+			const archiveId = crypto.randomBytes(2).readUInt16BE(0)
 			for (let group = 0; group < groupCount; group++) {
 				const groupSource = Buffer.alloc(groupSize)
 				const sourceOffset = group * groupSize
@@ -717,7 +738,7 @@ class TapeStore {
 		try {
 			const store = new TapeStore(absolute, fd, options)
 			store._scanRows()
-			store._loadIndex()
+			if (!options.skipIndex) store._loadIndex()
 			return store
 		} catch (error) {
 			fs.closeSync(fd)
@@ -755,18 +776,26 @@ class TapeStore {
 		let nextScanProgress = scanProgressEvery
 		let info = null
 		let found = 0
+		let lastRun = null
 		this._walkPhysicalRows((_, meta) => {
 			if (!info) {
 				info = { archiveId: meta.archiveId, groupCount: meta.groupCount, sourceLength: meta.sourceLength, indexOffset: meta.indexOffset }
 				const rows = info.groupCount * PARITY_SHARDS
-				if (!Number.isSafeInteger(rows) || rows > (this.options.maxRows || 100000000)) throw new Error('tape row count exceeds maxRows')
-				this.rows = new Float64Array(rows)
-				this.rows.fill(-1)
+				if (!Number.isSafeInteger(rows) || rows > (this.options.maxRows ?? Infinity)) throw new Error('tape row count exceeds maxRows')
+				this.rows = { length: rows, runs: [], reordered: new Map() }
 			}
-			if (meta.archiveId === info.archiveId && meta.groupCount === info.groupCount && meta.sourceLength === info.sourceLength && meta.indexOffset === info.indexOffset && this.rows[meta.rowSequence] < 0) {
-				this.rows[meta.rowSequence] = meta.fileOffset
-				found++
+			if (meta.archiveId !== info.archiveId || meta.sourceLength !== info.sourceLength || meta.indexOffset !== info.indexOffset) return
+			const { rowSequence, fileOffset } = meta
+			if (lastRun && rowSequence <= lastRun.last) {
+				if (this._rowOffset(rowSequence) >= 0) return
+				this.rows.reordered.set(rowSequence, fileOffset)
+			} else if (lastRun && rowSequence === lastRun.last + 1 && fileOffset === lastRun.offset + (rowSequence - lastRun.first) * TAPE_ROW_BYTES) {
+				lastRun.last = rowSequence
+			} else {
+				lastRun = { first: rowSequence, last: rowSequence, offset: fileOffset }
+				this.rows.runs.push(lastRun)
 			}
+			found++
 		}, (scanned, size) => {
 			if (typeof this.options.progress === 'function' && (scanned >= nextScanProgress || scanned === size)) {
 				this.options.progress({ phase: 'row-scan', bytes_scanned: scanned, total_bytes: size, completion_percent: Number((scanned * 100 / size).toFixed(2)) })
@@ -780,11 +809,25 @@ class TapeStore {
 		this.rootOffset = info.indexOffset
 	}
 
+	_rowOffset(sequence) {
+		const { runs, reordered } = this.rows
+		let first = 0
+		let end = runs.length
+		while (first < end) {
+			const middle = Math.floor((first + end) / 2)
+			const run = runs[middle]
+			if (sequence < run.first) end = middle
+			else if (sequence > run.last) first = middle + 1
+			else return run.offset + (sequence - run.first) * TAPE_ROW_BYTES
+		}
+		return reordered.get(sequence) ?? -1
+	}
+
 	_readStripeRows(first, end, buffer, visit) {
 		let windowStart = -1
 		let windowEnd = -1
 		for (let sequence = first; sequence < end; sequence++) {
-			const offset = this.rows[sequence]
+			const offset = this._rowOffset(sequence)
 			let parsed = null
 			if (offset >= 0) {
 				if (offset < windowStart || offset + TAPE_ROW_BYTES > windowEnd) {
@@ -872,7 +915,7 @@ class TapeStore {
 			const sequence = meta.rowSequence
 			if (meta.archiveId !== this.info.archiveId || meta.groupCount !== this.info.groupCount ||
 				meta.sourceLength !== this.info.sourceLength || meta.indexOffset !== this.info.indexOffset ||
-				this.rows[sequence] !== meta.fileOffset) return
+				this._rowOffset(sequence) !== meta.fileOffset) return
 			if (count && (sequence !== first + count || count === READ_BATCH_GROUPS)) flush()
 			if (!count) first = sequence
 			const start = count * SPOOL_ROW_BYTES
@@ -901,7 +944,7 @@ class TapeStore {
 	}
 
 	// Read contiguous stripe slices and transpose one batch at a time into logical group order.
-	*_sourceBatches(report, verifyOptions) {
+	*_sourceBatches(report, verifyOptions, sourceGroupLimit = this.info.groupCount) {
 		const directory = fs.mkdtempSync(path.join(path.dirname(this.filePath), '.tape-read-'))
 		let fd
 		try {
@@ -912,11 +955,13 @@ class TapeStore {
 			this._spoolRows(fd, report, progress, Math.max(1, every || Math.ceil(this.rows.length / 100)))
 			const groupProgressEvery = Math.max(1, every || Math.ceil(groupCount / 100))
 			let nextProgress = groupProgressEvery
-			const batchGroups = Math.min(groupCount, READ_BATCH_GROUPS)
+			const groupLimit = Math.min(groupCount, sourceGroupLimit)
+			const batchGroups = Math.min(groupLimit, READ_BATCH_GROUPS)
+			if (!batchGroups) return
 			const stripes = Buffer.allocUnsafe(batchGroups * SPOOL_ROW_BYTES * PARITY_SHARDS)
 			const source = verifyOptions ? null : Buffer.allocUnsafe(batchGroups * GROUP_BYTES)
-			for (let first = 0; first < groupCount; first += batchGroups) {
-				const count = Math.min(batchGroups, groupCount - first)
+			for (let first = 0; first < groupLimit; first += batchGroups) {
+				const count = Math.min(batchGroups, groupLimit - first)
 				const stripeBytes = count * SPOOL_ROW_BYTES
 				for (let stripe = 0; stripe < PARITY_SHARDS; stripe++) {
 					const target = stripes.subarray(stripe * stripeBytes, (stripe + 1) * stripeBytes)
@@ -966,7 +1011,7 @@ class TapeStore {
 
 	*_scanFrames() {
 		const report = { present_rows: 0, damaged_cells: 0, repaired_groups: 0, unrecoverable_groups: 0 }
-		const batches = this._sourceBatches(report)
+		const batches = this._sourceBatches(report, undefined, Math.ceil(this.info.indexOffset / GROUP_BYTES))
 		let batch = Buffer.alloc(0)
 		let used = 0
 		const read = (target, start = 0) => {
@@ -996,8 +1041,6 @@ class TapeStore {
 				yield { frame, offset }
 				offset += length
 			}
-			// Check any remaining groups after the final record, including the index tail.
-			while (!batches.next().done) {}
 		} finally {
 			try { batches.return() }
 			finally {
@@ -1010,7 +1053,7 @@ class TapeStore {
 	_loadIndex() {
 		const block = this._readRange(this.info.indexOffset, this.info.sourceLength - this.info.indexOffset)
 		if (typeof this.options.progress === 'function') this.options.progress({ phase: 'index-load', stage: 'start', index_bytes: block.length })
-		if (block.length < 44 || block.toString('ascii', 0, 4) !== 'IDX6') throw new Error('tape index frame is damaged or unsupported')
+		if (block.length < 44 || block.toString('ascii', 0, 4) !== 'IDX7') throw new Error('tape index frame is damaged or unsupported')
 		this.formatVersion = TAPE_FORMAT_VERSION
 		const rawLength = block.readUInt32BE(4)
 		const packedLength = block.readUInt32BE(8)
@@ -1090,8 +1133,7 @@ class TapeStore {
 		const prefix = options.prefix ? safeVirtualPath(options.prefix).replace(/\/?$/, '/') : ''
 		const after = prefix + String(options.after || '')
 		for (const { frame, offset } of this._scanFrames()) {
-			const start = FRAME_HEADER_BYTES + frame.readUInt16BE(14)
-			const key = frame.toString('utf8', start, start + frame.readUInt16BE(16))
+			const key = decodeFramePath(frame)
 			if (key < after || (prefix && !key.startsWith(prefix))) continue
 			const meta = this._find(key)
 			if (!meta || meta.kind !== 'record' || meta.frameOffset !== offset || meta.frameLength !== frame.length) throw new Error('record metadata disagrees with tape index')
@@ -1153,8 +1195,10 @@ class TapeStore {
 			const decoded = decodeRecord(frame, { frameOffset: offset }, (blockOffset, length) => this._readDedupeBlock(blockOffset, length), (blockOffset, block) => this._cacheDedupeBlock(blockOffset, block))
 			records.push({ id: decoded.id, path: decoded.path, value: decoded.data, contentType: decoded.contentType, sequence: decoded.sequence })
 		}
-		const pathEntries = [...records].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0)
-		this._replace(pathEntries)
+		const tombstones = this.indexEntries.filter(item => item.kind === 'tombstone')
+		const directories = this.indexEntries.filter(item => item.kind === 'directory').map(item => item.path)
+		const pathEntries = [...records, ...tombstones].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0)
+		this._replace(pathEntries, directories)
 		return { records: records.length, rebuilt: true }
 	}
 
@@ -1172,7 +1216,7 @@ class TapeStore {
 			try { fs.rmSync(temp, { force: true }) } catch {}
 			throw error
 		}
-		const reopened = TapeStore.open(this.filePath, this.options)
+		const reopened = TapeStore.open(this.filePath, { ...this.options, skipIndex: false })
 		this.fd = reopened.fd
 		this.closed = false
 		this.rows = reopened.rows
