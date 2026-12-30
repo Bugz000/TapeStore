@@ -73,7 +73,7 @@ async function refresh() {
 	$('staged').textContent = info.readOnly ? 'Read only' : `${info.staged.toLocaleString()} staged`
 	$('flush').disabled = info.readOnly || !info.staged
 	$('discard').disabled = info.readOnly || !info.staged
-	for (const id of ['put', 'push', 'patch', 'remove', 'compact', 'import', 'upload', 'upload-folder']) $(id).disabled = info.readOnly
+	for (const id of ['put', 'push', 'patch', 'remove', 'compact', 'repair', 'queue-maintenance', 'cancel-maintenance', 'import', 'upload', 'upload-folder']) $(id).disabled = info.readOnly
 	const collections = await request('collections')
 	$('collections').replaceChildren(...collections.map(name => {
 		const button = control(name, run(() => useCollection(name)))
@@ -186,7 +186,8 @@ async function showView(view) {
 	if (view === 'files') await browse()
 	if (view === 'maintenance') {
 		await refresh()
-		$('braille').textContent = (await request('preview')).rows
+		const [sample] = await Promise.all([request('preview'), showMaintenanceSettings()])
+		$('braille').textContent = sample.rows
 	}
 }
 
@@ -239,9 +240,53 @@ on('discard', async () => {
 	notify(`${result.discarded} staged changes discarded.`)
 })
 on('verify', async () => { $('maintenance-result').textContent = JSON.stringify(await post('verify'), null, 2) })
+const maintenanceControls = () => [...$('maintenance-options').querySelectorAll('[name]')]
+function workspaceBytes() {
+	if (!$('maintenance-workspace').reportValidity()) throw new Error('Enter a workspace between 1 and 256 MiB.')
+	return Number(value('maintenance-workspace')) * 1024 * 1024
+}
+async function showMaintenanceSettings(updateFields = true) {
+	const info = await request('maintenance', { params: { workspace: workspaceBytes() } })
+	if (updateFields) {
+		for (const input of maintenanceControls()) {
+			if (input.type === 'checkbox') input.checked = info.desired[input.name]
+			else input.value = info.desired[input.name]
+		}
+		$('maintenance-profile').value = ''
+	}
+	$('cancel-maintenance').disabled = state.readOnly || !info.pending
+	$('maintenance-status').textContent = info.pending ? 'Settings queued. They become applied after compaction covers the whole tape.' : 'No queued changes.'
+	$('maintenance-applied').textContent = info.applied ? JSON.stringify(info.applied, null, 2) : 'This tape has no maintenance settings checkpoint yet.'
+	const { plan } = info
+	const mib = count => (count / (1024 * 1024)).toFixed(2) + ' MiB'
+	$('maintenance-plan').textContent = `${plan.eligible_segments} eligible suffix segments (${mib(plan.region_bytes)}). ${plan.prefix_segments} earlier segments outside this pass. Journal growth is capped at ${mib(plan.maximum_tape_growth)}.`
+}
+on('repair', async () => {
+	$('maintenance-result').textContent = JSON.stringify(await post('repair'), null, 2)
+	await showView('maintenance')
+})
+on('maintenance-options', async () => {
+	const settings = Object.fromEntries(maintenanceControls().map(input => [input.name, input.type === 'checkbox' ? input.checked : input.type === 'number' ? Number(input.value) : input.value]))
+	await post('maintenance-settings', settings)
+	await showMaintenanceSettings()
+}, 'submit')
+on('cancel-maintenance', async () => { await post('maintenance-settings', null); await showMaintenanceSettings() })
+on('plan-maintenance', () => showMaintenanceSettings(false))
+on('maintenance-profile', () => {
+	const preset = { fast: ['deflate', 1, 24, false, false], balanced: ['brotli', 4, 24, true, false], dense: ['best', 7, 48, true, true] }[value('maintenance-profile')]
+	if (!preset) return
+	const controls = $('maintenance-options').elements
+	const [codec, level, records, deduplicate, delta] = preset
+	controls.compressionMethod.value = codec
+	controls.compressionLevel.value = level
+	controls.pageRecords.value = records
+	controls.deduplicateRecords.checked = deduplicate
+	controls.deltaRecords.checked = delta
+}, 'change')
 on('compact', async () => {
-	if (!window.confirm('Compact the tape and keep the previous file as a backup?')) return
-	$('maintenance-result').textContent = JSON.stringify(await post('compact'), null, 2)
+	$('maintenance-result').textContent = 'Auditing and compacting the eligible region…'
+	try { $('maintenance-result').textContent = JSON.stringify(await post('compact', { workspaceBytes: workspaceBytes() }), null, 2) }
+	catch (error) { $('maintenance-result').textContent = error.message; throw error }
 	await showView('maintenance')
 })
 

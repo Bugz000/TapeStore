@@ -20,7 +20,8 @@ const HELP = `Usage: node tape-cli.js <command> <tape> [arguments]
   verify <tape>                          Check rows, parity, index and content
   rebuild-index <tape>                   Reconstruct indexes from frames
   repair <tape>                          Restore damaged cells in known physical slots
-  compact <tape>                         Repack live files and keep a backup
+  compact <tape> [workspace-MiB]         Audit and compact a bounded tape suffix
+  settings <tape> [json|reset]           Inspect, queue or cancel compaction settings
   migrate-utf16le <tape> <new-tape>       Verify and convert a healthy legacy tape
   preview <tape> [rows]                  Print the first Braille rows
 
@@ -53,7 +54,7 @@ async function run([command, file, ...args]) {
 		json(TapeStore.migrateLegacy(file, args[0]))
 		return
 	}
-	const readOnly = ['ls', 'stat', 'get', 'info', 'extract', 'verify'].includes(command)
+	const readOnly = ['ls', 'stat', 'get', 'info', 'extract', 'verify'].includes(command) || command === 'settings' && !args.length
 	let store
 	try {
 		try { store = TapeStore.open(file, { readOnly }) }
@@ -137,7 +138,10 @@ async function run([command, file, ...args]) {
 				break
 			case 'compact':
 			case 'maintain':
-				json(store.maintain())
+				json(store.maintain({ workspaceBytes: args[0] === undefined ? undefined : Number(args[0]) * 1024 * 1024 }))
+				break
+			case 'settings':
+				json(args.length ? store.queueMaintenance(args[0] === 'reset' ? null : JSON.parse(args[0])) : store.maintenanceSettings())
 				break
 			default: throw new Error('unknown command ' + command)
 		}

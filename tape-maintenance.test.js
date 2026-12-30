@@ -5,8 +5,11 @@ const fs = require('node:fs')
 const path = require('node:path')
 const crypto = require('node:crypto')
 const { spawnSync } = require('node:child_process')
+const { once } = require('node:events')
 const test = require('node:test')
 const { TapeStore } = require('./tape-store')
+const { TapeDB } = require('./tape-db')
+const { makeServer } = require('./tape-web')
 
 if (process.argv[2] === '--interrupt') {
 	const store = TapeStore.open(process.argv[3])
@@ -93,7 +96,7 @@ test('compaction repairs live damage, deduplicates different paths and survives 
 	} finally { store.close(false) }
 })
 
-for (const phase of ['stage', 'seal', 'relocate', 'truncate']) test(`process exit during ${phase} preserves committed records`, () => {
+for (const phase of ['stage', 'verified', 'seal', 'relocate', 'truncate']) test(`process exit during ${phase} preserves committed records`, () => {
 	const { file, expected } = fixture(phase)
 	const before = fs.readFileSync(file)
 	const child = spawnSync(process.execPath, [__filename, '--interrupt', file, phase], { encoding: 'utf8', timeout: 30_000 })
@@ -109,7 +112,7 @@ for (const phase of ['stage', 'seal', 'relocate', 'truncate']) test(`process exi
 	const recovered = TapeStore.open(file)
 	try {
 		check(recovered, expected)
-		if (phase === 'stage') assert(fs.readFileSync(file).equals(before))
+		if (phase === 'stage' || phase === 'verified') assert(fs.readFileSync(file).equals(before))
 		else assert(recovered.openSize < before.length)
 	} finally { recovered.close(false) }
 })
@@ -156,4 +159,69 @@ test('queued settings survive restart and cancellation and apply only after veri
 		assert.equal(store.maintenanceSettings().applied.compressionMethod, 'deflate')
 		check(store, expected)
 	} finally { store.close(false) }
+})
+
+test('shifted files use exact bounded one-hop deltas and can disable them', () => {
+	const shared = crypto.createHash('sha512').update('canonical raw body').digest()
+	const content = Buffer.concat(Array.from({ length: 40 }, (_, i) => crypto.createHash('sha512').update(shared).update(String(i)).digest()))
+	const records = Array.from({ length: 20 }, (_, i) => ({ path: String(i).padStart(3, '0'), value: Buffer.concat([Buffer.alloc(i, i), content]) }))
+	for (const deltaRecords of [false, true]) {
+		const file = path.join(scratch, `delta-${deltaRecords}.tape`)
+		const result = TapeStore.bulkLoad(file, records, { deltaRecords, deduplicateBlocks: false })
+		assert.equal(result.delta_records, deltaRecords ? 19 : 0)
+		const store = TapeStore.open(file, { readOnly: true })
+		try {
+			assert(store.verify().repairable)
+			for (const record of records) assert(store.get(record.path).data.equals(record.value))
+		} finally { store.close(false) }
+	}
+})
+
+test('unrecoverable data aborts compaction without overwriting the tape', () => {
+	const { file } = fixture('unrecoverable')
+	const store = TapeStore.open(file)
+	try {
+		const part = store.segments[1]
+		const damage = fs.readFileSync(file)
+		const first = TapeStore._parseRowMeta(damage.subarray(part.start, part.start + 258))
+		for (let at = part.start; at < part.end; at += 258) {
+			const row = TapeStore._parseRowMeta(damage.subarray(at, at + 258))
+			if (row.group === first.group) damage[at] ^= 1
+		}
+		// Remove a seventeenth data cell in the same group.
+		damage[part.start + 64] ^= 1
+		fs.writeFileSync(file, damage)
+		fs.utimesSync(file, new Date(), new Date(Date.now() + 2000))
+		assert.throws(() => store.maintain(), /repair capacity|reconstruct/)
+		assert(fs.readFileSync(file).equals(damage))
+	} finally { store.close(false) }
+})
+
+test('the Web UI serves and applies deferred settings through its maintenance API', async () => {
+	const { file, expected } = fixture('web')
+	const db = TapeDB.open(file)
+	const server = makeServer(db).listen(0, '127.0.0.1')
+	await once(server, 'listening')
+	const base = `http://127.0.0.1:${server.address().port}`
+	async function api(route, data) {
+		const options = data === undefined ? {} : { method: 'POST', headers: { 'X-TapeStore-Request': 'local', 'Content-Type': 'application/json' }, body: JSON.stringify(data) }
+		const response = await fetch(`${base}/api/${route}`, options)
+		const result = await response.json()
+		assert(response.ok, JSON.stringify(result))
+		return result
+	}
+	try {
+		const markup = await (await fetch(base)).text()
+		assert(markup.includes('Queue settings'))
+		assert(!markup.includes('name="rowEncoding"'))
+		assert(!(await api('maintenance')).pending)
+		assert((await api('maintenance-settings', { compressionMethod: 'deflate', pageRecords: 48 })).pending)
+		assert.equal((await api('maintenance')).applied, null)
+		assert((await api('compact', { workspaceBytes: 64 * 1024 * 1024 })).settings_applied)
+		assert.equal((await api('maintenance')).applied.pageRecords, 48)
+		check(db.store, expected)
+	} finally {
+		await new Promise(resolve => server.close(resolve))
+		db.close()
+	}
 })

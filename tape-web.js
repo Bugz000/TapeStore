@@ -62,6 +62,7 @@ async function route(db, request, response, url) {
 	const key = request.method + ' ' + url.pathname
 	switch (key) {
 		case 'GET /api/info': return send(response, { ...db.info(), name: path.basename(db.store.filePath) })
+		case 'GET /api/maintenance': return send(response, db.maintenance(get('workspace') === undefined ? undefined : Number(get('workspace'))))
 		case 'GET /api/collections': return send(response, db.collections())
 		case 'GET /api/document': return send(response, requireRow(db.get(collection, id)))
 		case 'POST /api/put': {
@@ -87,7 +88,8 @@ async function route(db, request, response, url) {
 		case 'POST /api/discard': return send(response, db.discard())
 		case 'POST /api/verify': return send(response, db.verify())
 		case 'POST /api/repair': return send(response, db.repair())
-		case 'POST /api/compact': return send(response, db.compact())
+		case 'POST /api/maintenance-settings': return send(response, db.queueMaintenance(await jsonBody(request)))
+		case 'POST /api/compact': return send(response, db.compact(request.headers['content-type'] ? { workspaceBytes: (await jsonBody(request)).workspaceBytes } : undefined))
 		case 'GET /api/export': {
 			db.find(collection, { limit: 1 })
 			attachment(response, collection + '.ndjson', 'application/x-ndjson')

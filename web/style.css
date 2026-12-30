@@ -9,3 +9,4 @@ label{display:block;color:var(--muted);font-size:.82rem;font-weight:600;margin:0
 @media(max-width:900px){.workspace{grid-template-columns:175px minmax(0,1fr)}.columns{grid-template-columns:1fr}.view-head{align-items:start;flex-wrap:wrap}}
 @media(max-width:650px){.topbar{flex-wrap:wrap}.session-tools{margin-left:0}.workspace{display:block}.sidebar{border-right:0;border-bottom:1px solid var(--edge);padding:.7rem}.sidebar nav{display:flex;flex-wrap:wrap}.collection-area{margin-top:.55rem;padding-top:.55rem}.collection-list{display:flex;flex-wrap:wrap}main{padding-top:1rem}.inline{flex-wrap:wrap}}
 .inline .check{flex:0 0 auto;display:flex;align-items:center;gap:.3rem}.check input{width:auto;margin:0}
+#maintenance-options select{display:block;width:100%;margin-top:.32rem;padding:.57rem .65rem;border:1px solid var(--edge);border-radius:5px;background:#0e191a;color:var(--ink);font:inherit}.maintenance-checks{margin:.7rem 0}

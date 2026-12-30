@@ -50,8 +50,33 @@
         </article>
       </section>
       <section id="maintenance" class="view" aria-labelledby="maintenance-title" hidden>
-        <div class="view-head"><div><p class="eyebrow">Archive integrity</p><h1 id="maintenance-title">Tape maintenance</h1></div><div class="inline"><button id="verify" type="button">Verify tape</button><button id="compact" type="button">Compact tape</button></div></div>
+        <div class="view-head"><h1 id="maintenance-title">Tape maintenance</h1><div class="inline wrap"><button id="verify" type="button">Verify tape</button><button id="repair" type="button">Repair cells</button><button id="compact" class="primary" type="button">Compact tape</button></div></div>
         <div id="metrics" class="metrics"></div>
+        <article class="panel">
+          <h2>Compaction settings</h2>
+          <p id="maintenance-status" class="empty" aria-live="polite"></p>
+          <form id="maintenance-options">
+            <div class="inline wrap">
+              <label>Preset<select id="maintenance-profile"><option value="">Custom</option><option value="fast">Fast</option><option value="balanced">Balanced</option><option value="dense">Dense</option></select></label>
+              <label>Codec<select name="compressionMethod"><option value="brotli">Brotli</option><option value="deflate">Deflate</option><option value="best">Best of both</option><option value="none">Raw</option></select></label>
+              <label>Level<input name="compressionLevel" type="number" min="0" max="9" required></label>
+              <label>Records per page<input name="pageRecords" type="number" min="2" max="48" required></label>
+              <label>Workspace (MiB)<input id="maintenance-workspace" type="number" value="64" min="1" max="256" required></label>
+            </div>
+            <div class="inline wrap maintenance-checks">
+              <label class="check"><input name="deduplicateRecords" type="checkbox">Whole-file dedupe</label>
+              <label class="check"><input name="deltaRecords" type="checkbox">Similar-file deltas</label>
+              <label class="check"><input name="deduplicateBlocks" type="checkbox">Block dedupe</label>
+              <label class="check"><input name="jsonColumnPages" type="checkbox">JSON columns</label>
+              <label class="check"><input name="binaryHexPages" type="checkbox">Binary hex fields</label>
+              <label class="check"><input name="pagePathReferences" type="checkbox">Path references</label>
+              <label class="check"><input name="redundancy" type="checkbox">Reed–Solomon parity</label>
+            </div>
+            <div class="inline wrap"><button id="queue-maintenance" type="submit">Queue settings</button><button id="cancel-maintenance" type="button">Cancel queued settings</button><button id="plan-maintenance" type="button">Check workspace</button></div>
+          </form>
+          <p id="maintenance-plan" class="empty"></p>
+          <details><summary>Last applied settings</summary><pre id="maintenance-applied"></pre></details>
+        </article>
         <article class="panel"><h2>Braille preview</h2><pre id="braille" class="braille"></pre></article>
         <article class="panel"><h2>Operation result</h2><pre id="maintenance-result" aria-live="polite"></pre></article>
       </section>

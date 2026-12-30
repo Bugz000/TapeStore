@@ -430,9 +430,14 @@ class TapeDB {
 	info() { return { ...this.store.describe(), readOnly: this.store.readOnly, staged: this.pending.size, stagedBytes: this.pendingBytes } }
 	verify() { return this.store.verify() }
 	repair() { return this.store.repair() }
-	compact() {
+	maintenance(workspace) { return { ...this.store.maintenanceSettings(), plan: this.store.maintenancePlan(workspace) } }
+	queueMaintenance(changes) {
+		if (this.pending.size) throw new TapeDBError('flush or discard staged writes before queuing maintenance', 409)
+		return this.store.queueMaintenance(changes)
+	}
+	compact(options) {
 		if (this.pending.size) throw new TapeDBError('flush or discard staged writes before compacting', 409)
-		return this.store.maintain()
+		return this.store.maintain(options)
 	}
 }
 
