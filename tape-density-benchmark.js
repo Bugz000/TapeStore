@@ -3,12 +3,16 @@
 const fs = require('node:fs')
 const path = require('node:path')
 const assert = require('node:assert/strict')
+const { execFileSync } = require('node:child_process')
 const { performance } = require('node:perf_hooks')
 const { TapeStore } = require('./tape-store')
 
 const count = 2000
 const out = path.join(__dirname, 'bench', 'density-2000')
 fs.mkdirSync(out, { recursive: true })
+const legacyFile = path.join(out, 'store-677cd55.js')
+fs.writeFileSync(legacyFile, execFileSync('git', ['show', '677cd55:tape-store.js'], { cwd: __dirname }))
+const LegacyTapeStore = require(legacyFile).TapeStore
 const comparePaths = (a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0
 
 function timed(action) {
@@ -72,14 +76,15 @@ const modes = [
 	{ name: 'directory-utf8-no-columns', options: { jsonColumnPages: false } },
 	{ name: 'compact-utf8', options: {} },
 	{ name: 'directory-utf8-48', options: { pageRecords: 48 } },
-	{ name: 'compact-utf16le', options: { rowEncoding: 'utf16le' } }
+	{ name: 'compact-utf16le', options: {} }
 ]
 
 function bench(workload, records, { name, options }, redundancy) {
 	const suffix = redundancy ? 'parity' : 'checksums'
 	const target = path.join(out, `${workload}-${name}-${suffix}.tape`)
 	fs.rmSync(target, { force: true })
-	const pack = timed(() => TapeStore.bulkLoad(target, records, { ...options, redundancy, maxTapeBytes: 52_000_000 }))
+	const Engine = name.endsWith('utf16le') ? TapeStore : LegacyTapeStore
+	const pack = timed(() => Engine.bulkLoad(target, records, { ...options, redundancy, maxTapeBytes: 52_000_000 }))
 	const open = timed(() => TapeStore.open(target, { readOnly: true }))
 	const store = open.result
 	try {

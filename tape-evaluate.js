@@ -323,11 +323,27 @@ function checkIndexSalvage() {
 	} finally { salvage.close(false) }
 }
 
-const real = datasetCases()
+const recoveryOnly = process.argv.includes('--recovery-only')
+const real = recoveryOnly ? [] : datasetCases()
 const identical = Buffer.concat(Array.from({ length: 32 }, (_, i) => crypto.createHash('sha256').update(String(i)).digest()))
 const repeated = generated('repeated', sampleCount, () => identical)
 const tiny = generated('tiny', sampleCount, i => 'entry ' + i + ': a compact note with a recurring sentence\n')
 const unique = generated('unique', sampleCount, i => Buffer.concat(Array.from({ length: 32 }, (_, j) => crypto.createHash('sha256').update(i + ':' + j).digest())))
+if (recoveryOnly) {
+	const protectedPage = reset('recovery-only-pages.tape')
+	const unprotectedPage = reset('recovery-only-pages-checksums.tape')
+	const protectedRaw = reset('recovery-only-raw.tape')
+	TapeStore.bulkLoad(protectedPage, tiny.records, { maxTapeBytes: maxBytes })
+	TapeStore.bulkLoad(unprotectedPage, tiny.records, { redundancy: false, maxTapeBytes: maxBytes })
+	TapeStore.bulkLoad(protectedRaw, unique.records, { compressionMethod: 'none', maxTapeBytes: maxBytes })
+	const recovery = checkRecovery(protectedRaw, unique.records)
+	recovery.push(checkIndexSalvage(), checkPageRecovery(protectedPage, tiny.records), checkPageRecovery(unprotectedPage, tiny.records, false))
+	if (recovery.some(result => !result)) throw new Error('missing packed-page recovery fixture')
+	checkAppend(protectedPage)
+	checkAppend(unprotectedPage, false)
+	console.log(`${recovery.length} damage checks and two append/rebuild cases passed with canonical rows.`)
+	process.exit(0)
+}
 const cases = [...real, tiny, repeated, unique]
 const variants = [
 	{ name: 'raw-payload-no-parity', options: { compressionMethod: 'none', deduplicateBlocks: false, redundancy: false } },
@@ -399,7 +415,7 @@ const baselines = cases.map(group => {
 		raw_seek_p50_ms: same.raw_seek_p50_ms, raw_seek_p95_ms: same.raw_seek_p95_ms, raw_seek_total_ms: same.raw_seek_total_ms,
 		read_speed_gain_pct: 0, allocation_saved_pct: 0, read_speed_ratio: 1, space_ratio: 1 }
 })
-const report = { format: 9, node: process.version, platform: process.platform, metric_specification: '../../quantify.md', benchmark_max_tape_bytes: maxBytes, elapsed_ms: rounded(performance.now() - started), sample: path.basename(sample), sample_without_parity: path.basename(unprotectedSample), baselines, results, recovery, append, append_without_parity: appendWithoutParity }
+const report = { format: 9, node: process.version, platform: process.platform, metric_specification: '../../README.md#benchmark-summary', benchmark_max_tape_bytes: maxBytes, elapsed_ms: rounded(performance.now() - started), sample: path.basename(sample), sample_without_parity: path.basename(unprotectedSample), baselines, results, recovery, append, append_without_parity: appendWithoutParity }
 fs.writeFileSync(path.join(out, 'evaluation.json'), JSON.stringify(report, null, 2) + '\n')
 const headline = ['case', 'redundancy', 'mode', 'configuration', 'files', 'im', 'raw_files_per_s', 'virtual_files_per_s', 'read_speed_gain_pct', 'raw_4k_bytes', 'tape_4k_bytes', 'allocated_bytes_saved', 'allocation_saved_pct', 'raw_seek_p95_ms', 'tape_seek_p95_ms', 'raw_write_buffered_ms', 'raw_write_flushed_ms', 'tape_pack_ms']
 const columns = [...new Set([...headline, ...Object.keys(results[0])])]

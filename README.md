@@ -14,9 +14,13 @@ TapeStore is a local JSON document store and file archive in a single Braille ta
 | Embedded document store | `const { TapeDB } = require('./tape-db')` |
 | Embedded archive engine | `const { TapeStore } = require('./tape-store')` |
 
-The browser workspace prints its address, normally `http://127.0.0.1:8787/`. Open it yourself. Add `--port 0` for a free port, or `--read-only` to browse an existing tape without writes. The Windows GUI starts its own local backend and closes it when you close the window. Use one writer for a tape at a time. Direct CLI writes against an already open workspace can leave that workspace with a stale index until reopened. If a parity-protected tape is damaged while open, Compact reloads the physical rows, confirms the segment indexes still match, and writes the recovered records into a fresh tape. The compact operation keeps the previous file as a backup.
+The browser workspace prints its address, normally `http://127.0.0.1:8787/`. Open it yourself. Add `--port 0` for a free port, or `--read-only` to browse an existing tape without writes. The Windows GUI starts its own local backend and closes it when you close the window. Use one writer for a tape at a time. Direct CLI writes against an already open workspace can leave that workspace with a stale index until reopened. If a parity-protected tape is damaged while open, Compact reloads the physical rows and confirms the segment indexes still match before writing.
 
 ## Benchmark summary
+
+The current [benchmark matrix](benchstats/index.html) compares UTF-16LE modes, the prior UTF-8 writer, raw files, and whole-stream gzip and Brotli. Run `node tape-bench-matrix.js --large` to include 100,000-record runs. Use `--quick` for a six-mode sweep. The older 2,000-file measurements below provide the raw-file historical baseline.
+
+On the real 2,000-file slice, the protected 48-record-page mode used 3.22 MB and completed the first random pass, including open, in 158 ms. The raw files used 8.19 MB under the 4 KiB allocation model and took 387 ms. Framed gzip used 0.64 MB for the same paths and payloads, with whole-stream extraction. For 100,000 generated tiny files, 48-record pages used 1.70 MB versus 2.85 MB with 24-record pages. The 100,000 distinct JSON workload used 71.34 MB versus 74.06 MB.
 
 Across three real dataset slices of 2,000 files each, the default tape with parity read **2.38× as many files per second**, packed **2.10× as many files per second** as buffered raw writes, and used **41% less modeled disk allocation**. Packing includes the final tape flush. The full random pass includes tape open and page preparation.
 
@@ -44,7 +48,7 @@ The writer stores one directory per text page. It can infer consecutive paths an
 | First 2,000 records from the audit generator | 2.96 MB | 2.65 MB | 2.53 MB | 1.78 MB |
 | Original files from `dataset/` | 5.32 MB | 4.84 MB | 4.81 MB | 3.24 MB |
 
-The JSON column layout was selected on all 84 default audit pages. The filename reference was selected for all 2,000 real files, cutting their protected tape from 5.27 MB to 4.84 MB with the same page size. Run `node tape-density-benchmark.js` to regenerate the [detailed density results](density-results.tsv). The report separates parity from checksum-only storage and measures packing, sequential scans, the first random pass including open, a repeated random pass, and verification. It writes sample tapes under `bench/density-2000/`. The ZPAQ figures above are from the supplied Linux audit and were not rerun on this machine.
+The JSON column layout was selected on all 84 default audit pages. The filename reference was selected for all 2,000 real files, cutting their legacy protected UTF-8 tape from 5.27 MB to 4.84 MB with the same page size. Run `node tape-density-benchmark.js` to regenerate the [detailed density results](density-results.tsv) using the earlier writer for the UTF-8 controls. The report separates parity from checksum-only storage and measures packing, sequential scans, the first random pass including open, a repeated random pass, and verification. It writes sample tapes under `bench/density-2000/`. The ZPAQ figures above are from the supplied Linux audit.
 
 Scaling the 2,000-record UTF-16LE audit tape linearly to 100,000 records gives about 89 MB, or 2.8× the supplied ZPAQ mode 1 size and 3.8× the mode 3 size. That estimate assumes the first 2,000 records are representative. It includes parity and is a size projection only.
 
@@ -89,7 +93,8 @@ try {
 | `index(collection, field)` | Build an equality index for this process. Writes in the collection invalidate it, and the next indexed query rebuilds it. It does not persist across openings. |
 | `importJSONL`, `exportJSONL` | Stream line-delimited JSON. Exports have `{id, document}` per line. Import accepts that shape or a bare document and commits in batches. An error can leave earlier batches committed. |
 | `getFile`, `putFile`, `deleteFile`, `listFiles` | Read or stage archive files outside the document namespace. Exact reads see staged changes. Directory listings show the committed view. |
-| `info`, `verify`, `compact` | Inspect the tape, verify committed data, or rewrite live data with a backup. Flush or discard before compaction. |
+| `info`, `verify`, `repair`, `compact` | Inspect and verify the tape, repair known damaged slots, or compact a bounded suffix. Flush or discard before compaction. |
+| `maintenance`, `queueMaintenance` | Read applied and desired settings and workspace eligibility. Pass a settings object to queue changes, or `null` to cancel them. |
 
 Collection names are 1–64 letters, digits, dots, underscores, or hyphens, starting with a letter or digit. IDs support valid Unicode up to 512 UTF-8 bytes. Documents are capped at 8 MiB. Pending writes are capped at 64 MiB and 10,000 keys. Query pages are capped at 1,000 rows. Use batches for write-heavy workloads. Each flush adds a tape segment.
 
@@ -126,7 +131,9 @@ The server listens on loopback and is meant for one local user. It has no authen
 | `POST /api/put`, `/api/push`, `/api/patch`, `/api/delete` | Query `collection`, and `id` except for push. Bodies use `document` for put/push and `changes` for patch. |
 | `POST /api/batch`, `/api/transact` | Query `collection`, body `{operations: [...]}`. `batch` stages and `transact` flushes. |
 | `POST /api/get-many`, `/api/find`, `/api/aggregate`, `/api/index` | Query `collection`. Bodies use `ids`, the find/aggregate options, or `field`. |
-| `POST /api/flush`, `/api/discard`, `/api/verify`, `/api/compact` | No body. Verification reads committed data. |
+| `POST /api/flush`, `/api/discard`, `/api/verify`, `/api/repair` | No body. Verification reads committed data. |
+| `GET /api/maintenance` | Applied settings, desired settings and a suffix plan. Optional query parameter `workspace` is in bytes. |
+| `POST /api/maintenance-settings`, `/api/compact` | Queue a settings object or cancel with JSON `null`. Compact takes optional `{ "workspaceBytes": 67108864 }`. |
 | `GET /api/export`, `POST /api/import` | Query `collection`. Export streams NDJSON. Import takes a raw NDJSON body of up to 32 MiB. |
 | `GET /api/files`, `GET /api/file`, `POST /api/file`, `POST /api/remove-file` | Browse with `directory` and optional `after`. For file operations use `path`. Upload takes a raw body up to 12 MiB and stages it. |
 | `GET /api/preview` | The first eight Braille rows. |
@@ -172,7 +179,8 @@ node tape-cli.js preview notes.tape 3
 node tape-cli.js verify notes.tape
 node tape-cli.js rebuild-index notes.tape
 node tape-cli.js repair notes.tape
-node tape-cli.js compact notes.tape
+node tape-cli.js compact notes.tape 64
+node tape-cli.js settings notes.tape '{"compressionMethod":"brotli","pageRecords":48}'
 node tape-cli.js migrate-utf16le legacy.tape converted.tape
 ```
 
@@ -186,8 +194,18 @@ Each group protects 32 data cells with 16 Reed–Solomon cells. Up to 16 invalid
 
 Parity is enabled by default. `node tape-cli.js pack notes.tape ./notes --no-parity` creates a tape that uses the third cell in each row for payload. It keeps checksums and the 128-glyph layout. Checksums detect damage and the reader reports an error when affected payload cannot be read. Use `{ redundancy: false }` to select this layout through the library. `migrate-utf16le` verifies a healthy legacy tape, streams its rows through a bounded buffer, verifies the new destination, and publishes it without modifying the source. Allow destination space for a complete UTF-16LE tape. TapeStore and its previews detect both encodings automatically. In an editor, select UTF-16LE explicitly if needed.
 
-On a healthy tape, opening probes segment boundaries and loads their compressed indexes. Scans and verification use bounded read windows and seek directly within those windows. Appending writes a new protected segment. It reuses the existing in-memory index and leaves prior tape bytes intact. Deduplication uses bounded 128-byte back references inside each segment, so an append does not search the previous payloads. `compact` can consolidate segments and deduplicate again. Small transactions still consume at least one 6,160-byte protected group. A process interruption during the final append copy can leave an incomplete segment. A segment's packed source is limited to just under 1 TiB. Its index and memory can impose lower limits.
+On a healthy tape, opening probes segment boundaries and loads their compressed indexes. Scans and verification use bounded read windows and seek directly within those windows. Appending writes a new segment and leaves prior tape bytes intact. It uses bounded 128-byte block references within the segment. A small protected UTF-16LE transaction consumes at least one 4,128-byte group. A process interruption during the final ordinary append copy can leave an incomplete segment. A segment's packed source is limited to just under 1 TiB. Its index and memory can impose lower limits.
 
-By default, the writer compresses neighboring small text records in pages of up to 24 records and 64 KiB before compression. Use `pageRecords: 48` to give the compressor more neighboring records at the cost of a larger page to decode on a cache miss. The full SHA-256 page digest covers the directory and original payloads. Standalone frames carry a record digest. The implicit index infers consecutive sequences, IDs equal to paths, shared prefixes, and adjacent frame and page offsets. It carries the same full index digest as the classic index. An index probe and page lookup decode Braille by read window and verify the index or page digest. Reads use cell checks and Reed–Solomon recovery when rows are damaged. Binary files and groups that fail the page size or compression checks use standalone frames with bounded block deduplication. Set `pagePacking: false` to use standalone compression throughout, with optional shared dictionary training. `compressionMethod: 'none'` switches off compression, `dictionary: false` skips training, and `deduplicateBlocks: false` disables block references. The density benchmark uses `jsonColumnPages: false` and `pagePathReferences: false` to measure the individual transforms. For the previous compact page layout, use `pageDirectory: false`. For readers that predate compact pages and implicit indexes, also set `compactPageRecords: false`, `binaryHexPages: false`, `implicitIndex: false`, and `rowEncoding: 'utf8'`.
+By default, the writer compresses neighboring small text records in pages of up to 24 records and 64 KiB before compression. Use `pageRecords: 48` to give the compressor more neighboring records at the cost of a larger page to decode on a cache miss. The full SHA-256 page digest covers the directory and original payloads. Standalone frames carry a record digest. The implicit index infers consecutive sequences, IDs equal to paths, shared prefixes, and adjacent frame and page offsets. It carries the same full index digest as the classic index. Reads use cell checks and Reed–Solomon recovery when rows are damaged. Binary files and groups that fail the page size or compression checks use standalone frames with bounded block deduplication. Set `pagePacking: false` to use standalone compression throughout, with optional shared dictionary training. `compressionMethod: 'none'` switches off compression, `dictionary: false` skips training, and `deduplicateBlocks: false` disables block references.
+
+### Deferred maintenance
+
+**Compact tape** audits committed rows, repairs recoverable cells and packs the eligible suffix. Within that suffix, it can deduplicate exact files across pages and append segments. A reference points directly to an immutable frame or page payload. The alias keeps its own path, ID, sequence and content type. A later deletion of the original path leaves the shared payload readable for surviving aliases. The optional similar-file mode stores an exact prefix or suffix from one canonical record with the changed bytes inline. On the shifted-binary fixture it cut a 1.84 MB tape to 136 KB. On the real sample it found zero useful deltas. Ordinary append stays on the local compression path.
+
+The default workspace is 64 MiB, with an 8 MiB source suffix limit. The Web UI shows the eligible region and the journal growth bound. After verifying the candidate, TapeStore writes a Reed–Solomon-protected redo region and seal inside the tape. Once the seal is durable it writes and verifies the destination, then truncates the journal and obsolete suffix. A writable open resumes a sealed transaction after interruption. Keep a single writer and reopen independent readers after compaction.
+
+Queued settings are tape records. The Web UI controls codec, level, page record limit, structural encodings, deduplication and parity. A partial suffix pass keeps whole-tape settings pending. A pass that would expand the selected region or exceed the workspace reports deferral. `node --test tape-maintenance.test.js` exercises actual process exits, journal corruption, tail reclamation, settings and legacy migration.
+
+This implementation can reclaim a bounded suffix. Interior free-space reuse, store-wide deduplication across retained regions and bounded-memory indexing for tens of terabytes still require a region catalog. Standalone index salvage remains a separate backup-producing rewrite. Ordinary maintenance operates within one physical Unicode encoding.
 
 Opening a single aligned segment up to 8 MiB can read it in one pass and prepare up to 192 indexed text pages, with an 8 MiB decoded-page budget. This trades some open time for faster subsequent random lookups. Larger tapes and multi-segment tapes load pages on demand and retain up to eight decoded pages per active segment. Set `prefetchPages: false` on `TapeStore.open()` to open without read-ahead or page preparation. Full verification reads the tape and checks parity independently of the lookup cache.
