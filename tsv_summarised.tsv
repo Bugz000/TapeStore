@@ -1,92 +1,124 @@
 RAW FILE PERFORMANCE — INDIVIDUAL FILES ON DISK (NoSQL-style baseline)
-The dataset rows read the original files from dataset/. Every raw workload starts at IM+0.
-┌───────────┬──────────────────────┬───────┬──────┬─────────┬──────────────┬───────────┬─────────────┬─────────────┬─────────────────┐
-│ Workload  │ Mode                 │ Files │ IM   │ Files/s │ 4 KiB alloc. │ Read gain │ Space saved │ Seek p95 ms │ Open + seeks ms │
-├───────────┼──────────────────────┼───────┼──────┼─────────┼──────────────┼───────────┼─────────────┼─────────────┼─────────────────┤
-│ dataset-1 │ RAW FILES (baseline) │ 2000  │ IM+0 │ 5,101   │ 8,192,000    │ 0.0%      │ 0.0%        │ 0.407       │ 447.3           │
-│ dataset-2 │ RAW FILES (baseline) │ 2000  │ IM+0 │ 5,595   │ 8,192,000    │ 0.0%      │ 0.0%        │ 0.344       │ 414.7           │
-│ dataset-3 │ RAW FILES (baseline) │ 2000  │ IM+0 │ 4,962   │ 8,192,000    │ 0.0%      │ 0.0%        │ 0.224       │ 384.4           │
-│ tiny      │ RAW FILES (baseline) │ 2000  │ IM+0 │ 5,079   │ 8,192,000    │ 0.0%      │ 0.0%        │ 0.334       │ 393.5           │
-│ repeated  │ RAW FILES (baseline) │ 2000  │ IM+0 │ 5,223   │ 8,192,000    │ 0.0%      │ 0.0%        │ 0.186       │ 342.7           │
-│ unique    │ RAW FILES (baseline) │ 2000  │ IM+0 │ 5,124   │ 8,192,000    │ 0.0%      │ 0.0%        │ 0.298       │ 379.6           │
-└───────────┴──────────────────────┴───────┴──────┴─────────┴──────────────┴───────────┴─────────────┴─────────────┴─────────────────┘
+Each workload contains 2,000 files. The raw rows are the IM+0 baseline.
+dataset-1 / dataset-2 / dataset-3: three disjoint sets of original files up to 4 KiB from dataset/.
+tiny: short text notes with a repeated sentence and a different entry number in each file.
+repeated: identical copies of one 1 KiB binary file. unique: different 1 KiB pseudorandom binary files.
+Writes start with input in memory. Raw Write ms is buffered. Flushed write ms flushes each raw file.
+Tape write times include encoding and the final flush. The two tape write columns show the same run.
+┌───────────┬──────────────────────┬───────┬──────┬──────────────┬──────────────┬───────────┬─────────────┬─────────────┬─────────────────┬──────────┬──────────────────┐
+│ Workload  │ Mode                 │ Files │ IM   │ Read files/s │ 4 KiB alloc. │ Read gain │ Space saved │ Seek p95 ms │ Open + seeks ms │ Write ms │ Flushed write ms │
+├───────────┼──────────────────────┼───────┼──────┼──────────────┼──────────────┼───────────┼─────────────┼─────────────┼─────────────────┼──────────┼──────────────────┤
+│ dataset-1 │ RAW FILES (baseline) │ 2000  │ IM+0 │ 4,318        │ 8,192,000    │ 0.0%      │ 0.0%        │ 0.370       │ 432.1           │ 2919.5   │ 24830.5          │
+│ dataset-2 │ RAW FILES (baseline) │ 2000  │ IM+0 │ 4,935        │ 8,192,000    │ 0.0%      │ 0.0%        │ 0.309       │ 402.9           │ 4054.5   │ 21680.7          │
+│ dataset-3 │ RAW FILES (baseline) │ 2000  │ IM+0 │ 4,947        │ 8,192,000    │ 0.0%      │ 0.0%        │ 0.343       │ 412.6           │ 2309.9   │ 21202.9          │
+│ tiny      │ RAW FILES (baseline) │ 2000  │ IM+0 │ 5,275        │ 8,192,000    │ 0.0%      │ 0.0%        │ 0.182       │ 659.7           │ 2473.5   │ 57301.0          │
+│ repeated  │ RAW FILES (baseline) │ 2000  │ IM+0 │ 5,792        │ 8,192,000    │ 0.0%      │ 0.0%        │ 0.242       │ 353.0           │ 958.0    │ 22261.6          │
+│ unique    │ RAW FILES (baseline) │ 2000  │ IM+0 │ 1,480        │ 8,192,000    │ 0.0%      │ 0.0%        │ 0.183       │ 337.9           │ 1564.1   │ 25166.0          │
+└───────────┴──────────────────────┴───────┴──────┴──────────────┴──────────────┴───────────┴─────────────┴─────────────┴─────────────────┴──────────┴──────────────────┘
 
-TAPE PERFORMANCE — SAME FILES, COMPARED WITH THE RAW ROW ABOVE
-“Tape / no compression or dedupe” still uses Braille rows and parity. Each pass seeks all 2,000 paths.
+TAPES WITHOUT REDUNDANCY — CHECKSUMS, NO PAYLOAD RECOVERY
+Same raw files and row width. The third cell holds data instead of parity.
+┌───────────┬─────────────────────────────────┬───────┬─────────┬──────────────┬──────────────┬───────────┬─────────────┬─────────────┬─────────────────┬──────────┬──────────────────┐
+│ Workload  │ Mode                            │ Files │ IM      │ Read files/s │ 4 KiB alloc. │ Read gain │ Space saved │ Seek p95 ms │ Open + seeks ms │ Write ms │ Flushed write ms │
+├───────────┼─────────────────────────────────┼───────┼─────────┼──────────────┼──────────────┼───────────┼─────────────┼─────────────┼─────────────────┼──────────┼──────────────────┤
+│ dataset-1 │ Tape / no compression or dedupe │ 2000  │ IM-40   │ 4,031        │ 21,438,464   │ -6.6%     │ -161.7%     │ 0.816       │ 1036.7          │ 1129.4   │ 1129.4           │
+│ dataset-1 │ Tape / text pages               │ 2000  │ IM+116  │ 9,530        │ 3,862,528    │ +120.7%   │ +52.9%      │ 0.064       │ 232.7           │ 528.0    │ 528.0            │
+│ dataset-2 │ Tape / no compression or dedupe │ 2000  │ IM-42   │ 4,333        │ 21,618,688   │ -12.2%    │ -163.9%     │ 0.730       │ 916.3           │ 1138.5   │ 1138.5           │
+│ dataset-2 │ Tape / text pages               │ 2000  │ IM+119  │ 11,264       │ 3,887,104    │ +128.3%   │ +52.5%      │ 0.045       │ 174.7           │ 470.9    │ 470.9            │
+│ dataset-3 │ Tape / no compression or dedupe │ 2000  │ IM-40   │ 4,539        │ 21,159,936   │ -8.2%     │ -158.3%     │ 0.588       │ 839.0           │ 1061.2   │ 1061.2           │
+│ dataset-3 │ Tape / text pages               │ 2000  │ IM+133  │ 12,607       │ 3,850,240    │ +154.8%   │ +53.0%      │ 0.044       │ 167.4           │ 490.6    │ 490.6            │
+│ tiny      │ Tape / no compression or dedupe │ 2000  │ IM+691  │ 36,610       │ 909,312      │ +594.0%   │ +88.9%      │ 0.169       │ 77.5            │ 186.0    │ 186.0            │
+│ tiny      │ Tape / text pages               │ 2000  │ IM+1568 │ 53,572       │ 299,008      │ +915.6%   │ +96.3%      │ 0.019       │ 44.8            │ 137.5    │ 137.5            │
+│ repeated  │ Tape / no compression or dedupe │ 2000  │ IM+19   │ 8,784        │ 8,708,096    │ +51.7%    │ -6.3%       │ 0.790       │ 708.7           │ 529.0    │ 529.0            │
+│ repeated  │ Tape / text pages               │ 2000  │ IM+433  │ 22,690       │ 1,130,496    │ +291.8%   │ +86.2%      │ 0.163       │ 100.2           │ 709.5    │ 709.5            │
+│ unique    │ Tape / no compression or dedupe │ 2000  │ IM+140  │ 9,089        │ 8,708,096    │ +513.9%   │ -6.3%       │ 0.567       │ 645.3           │ 521.8    │ 521.8            │
+│ unique    │ Tape / text pages               │ 2000  │ IM+151  │ 9,920        │ 8,708,096    │ +570.0%   │ -6.3%       │ 0.618       │ 692.3           │ 1171.2   │ 1171.2           │
+└───────────┴─────────────────────────────────┴───────┴─────────┴──────────────┴──────────────┴───────────┴─────────────┴─────────────┴─────────────────┴──────────┴──────────────────┘
+
+TAPES WITH REDUNDANCY — REED–SOLOMON PAYLOAD RECOVERY
+“Tape / no compression or dedupe” still has parity in this section. Each pass seeks all 2,000 paths.
 Lookups start after opening the tape. The detailed TSV includes tape open time and open plus all seeks.
-┌───────────┬──────────────────────────────────┬───────┬─────────┬─────────┬──────────────┬───────────┬─────────────┬─────────────┬─────────────────┐
-│ Workload  │ Mode                             │ Files │ IM      │ Files/s │ 4 KiB alloc. │ Read gain │ Space saved │ Seek p95 ms │ Open + seeks ms │
-├───────────┼──────────────────────────────────┼───────┼─────────┼─────────┼──────────────┼───────────┼─────────────┼─────────────┼─────────────────┤
-│ dataset-1 │ Tape / no compression or dedupe  │ 2000  │ IM-60   │ 3,216   │ 32,157,696   │ -37.0%    │ -292.6%     │ 1.021       │ 1152.0          │
-│ dataset-1 │ Tape / dedupe only               │ 2000  │ IM-48   │ 4,141   │ 24,199,168   │ -18.8%    │ -195.4%     │ 1.194       │ 1121.9          │
-│ dataset-1 │ Tape / Deflate only              │ 2000  │ IM-9    │ 5,876   │ 11,362,304   │ +15.2%    │ -38.7%      │ 0.504       │ 775.3           │
-│ dataset-1 │ Tape / Brotli only               │ 2000  │ IM-10   │ 5,645   │ 11,190,272   │ +10.7%    │ -36.6%      │ 0.750       │ 853.6           │
-│ dataset-1 │ Tape / Brotli + dedupe           │ 2000  │ IM-6    │ 6,210   │ 11,190,272   │ +21.7%    │ -36.6%      │ 0.630       │ 796.7           │
-│ dataset-1 │ Tape / Brotli + dictionary       │ 2000  │ IM+6    │ 6,412   │ 9,203,712    │ +25.7%    │ -12.3%      │ 0.636       │ 757.5           │
-│ dataset-1 │ Tape / fast Deflate + dictionary │ 2000  │ IM-4    │ 5,839   │ 10,244,096   │ +14.5%    │ -25.1%      │ 0.535       │ 776.2           │
-│ dataset-1 │ Tape / dense Brotli + dictionary │ 2000  │ IM+4    │ 6,111   │ 9,150,464    │ +19.8%    │ -11.7%      │ 0.529       │ 743.8           │
-│ dataset-1 │ Tape / text pages (default)      │ 2000  │ IM+61   │ 9,396   │ 5,799,936    │ +84.2%    │ +29.2%      │ 0.090       │ 216.0           │
-│ dataset-1 │ Tape / denser text pages         │ 2000  │ IM+86   │ 11,650  │ 5,427,200    │ +128.4%   │ +33.8%      │ 0.049       │ 209.1           │
-│ dataset-1 │ Tape / smaller text pages        │ 2000  │ IM+61   │ 10,308  │ 6,414,336    │ +102.1%   │ +21.7%      │ 0.046       │ 231.2           │
-│ dataset-1 │ Tape / Deflate text pages        │ 2000  │ IM+68   │ 11,287  │ 6,434,816    │ +121.3%   │ +21.4%      │ 0.049       │ 210.5           │
-│ dataset-2 │ Tape / no compression or dedupe  │ 2000  │ IM-60   │ 3,568   │ 32,423,936   │ -36.2%    │ -295.8%     │ 0.694       │ 912.5           │
-│ dataset-2 │ Tape / dedupe only               │ 2000  │ IM-50   │ 4,249   │ 24,395,776   │ -24.1%    │ -197.8%     │ 0.950       │ 994.9           │
-│ dataset-2 │ Tape / Deflate only              │ 2000  │ IM-11   │ 6,190   │ 11,448,320   │ +10.6%    │ -39.8%      │ 0.632       │ 773.4           │
-│ dataset-2 │ Tape / Brotli only               │ 2000  │ IM-18   │ 5,229   │ 11,276,288   │ -6.5%     │ -37.6%      │ 0.567       │ 757.1           │
-│ dataset-2 │ Tape / Brotli + dedupe           │ 2000  │ IM-15   │ 5,558   │ 11,276,288   │ -0.7%     │ -37.6%      │ 0.589       │ 763.5           │
-│ dataset-2 │ Tape / Brotli + dictionary       │ 2000  │ IM-4    │ 5,871   │ 9,236,480    │ +4.9%     │ -12.8%      │ 0.481       │ 707.5           │
-│ dataset-2 │ Tape / fast Deflate + dictionary │ 2000  │ IM-8    │ 5,946   │ 10,252,288   │ +6.3%     │ -25.1%      │ 0.550       │ 727.8           │
-│ dataset-2 │ Tape / dense Brotli + dictionary │ 2000  │ IM+2    │ 6,451   │ 9,166,848    │ +15.3%    │ -11.9%      │ 0.650       │ 795.3           │
-│ dataset-2 │ Tape / text pages (default)      │ 2000  │ IM+60   │ 10,200  │ 5,828,608    │ +82.3%    │ +28.9%      │ 0.052       │ 222.1           │
-│ dataset-2 │ Tape / denser text pages         │ 2000  │ IM+69   │ 10,667  │ 5,451,776    │ +90.6%    │ +33.5%      │ 0.047       │ 210.3           │
-│ dataset-2 │ Tape / smaller text pages        │ 2000  │ IM+46   │ 9,375   │ 6,471,680    │ +67.6%    │ +21.0%      │ 0.061       │ 238.6           │
-│ dataset-2 │ Tape / Deflate text pages        │ 2000  │ IM+54   │ 10,529  │ 6,459,392    │ +88.2%    │ +21.1%      │ 0.066       │ 220.6           │
-│ dataset-3 │ Tape / no compression or dedupe  │ 2000  │ IM-55   │ 3,845   │ 31,739,904   │ -22.5%    │ -287.4%     │ 0.664       │ 904.9           │
-│ dataset-3 │ Tape / dedupe only               │ 2000  │ IM-45   │ 4,428   │ 24,104,960   │ -10.8%    │ -194.3%     │ 0.849       │ 935.4           │
-│ dataset-3 │ Tape / Deflate only              │ 2000  │ IM-6    │ 6,021   │ 11,268,096   │ +21.3%    │ -37.5%      │ 0.580       │ 737.9           │
-│ dataset-3 │ Tape / Brotli only               │ 2000  │ IM-5    │ 6,090   │ 11,096,064   │ +22.7%    │ -35.5%      │ 0.567       │ 731.2           │
-│ dataset-3 │ Tape / Brotli + dedupe           │ 2000  │ IM-10   │ 5,431   │ 11,096,064   │ +9.4%     │ -35.5%      │ 0.629       │ 767.2           │
-│ dataset-3 │ Tape / Brotli + dictionary       │ 2000  │ IM+6    │ 6,254   │ 9,154,560    │ +26.0%    │ -11.8%      │ 0.496       │ 715.4           │
-│ dataset-3 │ Tape / fast Deflate + dictionary │ 2000  │ IM-3    │ 5,760   │ 10,203,136   │ +16.1%    │ -24.6%      │ 0.612       │ 768.8           │
-│ dataset-3 │ Tape / dense Brotli + dictionary │ 2000  │ IM+10   │ 6,639   │ 9,089,024    │ +33.8%    │ -10.9%      │ 0.632       │ 760.5           │
-│ dataset-3 │ Tape / text pages (default)      │ 2000  │ IM+71   │ 10,275  │ 5,775,360    │ +107.1%   │ +29.5%      │ 0.044       │ 206.4           │
-│ dataset-3 │ Tape / denser text pages         │ 2000  │ IM+81   │ 10,687  │ 5,414,912    │ +115.4%   │ +33.9%      │ 0.048       │ 204.3           │
-│ dataset-3 │ Tape / smaller text pages        │ 2000  │ IM+56   │ 9,446   │ 6,414,336    │ +90.4%    │ +21.7%      │ 0.047       │ 222.0           │
-│ dataset-3 │ Tape / Deflate text pages        │ 2000  │ IM+66   │ 10,671  │ 6,410,240    │ +115.0%   │ +21.8%      │ 0.048       │ 214.8           │
-│ tiny      │ Tape / no compression or dedupe  │ 2000  │ IM+572  │ 37,904  │ 1,355,776    │ +646.3%   │ +83.5%      │ 0.153       │ 67.5            │
-│ tiny      │ Tape / dedupe only               │ 2000  │ IM+593  │ 40,413  │ 1,355,776    │ +695.7%   │ +83.5%      │ 0.137       │ 72.4            │
-│ tiny      │ Tape / Deflate only              │ 2000  │ IM+542  │ 34,655  │ 1,355,776    │ +582.3%   │ +83.5%      │ 0.134       │ 67.0            │
-│ tiny      │ Tape / Brotli only               │ 2000  │ IM+564  │ 37,071  │ 1,355,776    │ +629.9%   │ +83.5%      │ 0.132       │ 63.7            │
-│ tiny      │ Tape / Brotli + dedupe           │ 2000  │ IM+544  │ 34,863  │ 1,355,776    │ +586.4%   │ +83.5%      │ 0.133       │ 69.8            │
-│ tiny      │ Tape / Brotli + dictionary       │ 2000  │ IM+359  │ 13,386  │ 1,024,000    │ +163.6%   │ +87.5%      │ 0.163       │ 146.9           │
-│ tiny      │ Tape / fast Deflate + dictionary │ 2000  │ IM+381  │ 14,444  │ 1,007,616    │ +184.4%   │ +87.7%      │ 0.166       │ 150.9           │
-│ tiny      │ Tape / dense Brotli + dictionary │ 2000  │ IM+383  │ 14,837  │ 1,024,000    │ +192.1%   │ +87.5%      │ 0.223       │ 172.9           │
-│ tiny      │ Tape / text pages (default)      │ 2000  │ IM+1236 │ 48,522  │ 438,272      │ +855.3%   │ +94.7%      │ 0.023       │ 50.2            │
-│ tiny      │ Tape / denser text pages         │ 2000  │ IM+1247 │ 47,939  │ 425,984      │ +843.9%   │ +94.8%      │ 0.021       │ 45.0            │
-│ tiny      │ Tape / smaller text pages        │ 2000  │ IM+1078 │ 44,720  │ 520,192      │ +780.5%   │ +93.7%      │ 0.022       │ 57.7            │
-│ tiny      │ Tape / Deflate text pages        │ 2000  │ IM+1142 │ 47,780  │ 499,712      │ +840.7%   │ +93.9%      │ 0.022       │ 45.6            │
-│ repeated  │ Tape / no compression or dedupe  │ 2000  │ IM+2    │ 8,622   │ 13,053,952   │ +65.1%    │ -59.4%      │ 0.575       │ 669.1           │
-│ repeated  │ Tape / dedupe only               │ 2000  │ IM+359  │ 22,783  │ 1,695,744    │ +336.2%   │ +79.3%      │ 0.160       │ 116.6           │
-│ repeated  │ Tape / Deflate only              │ 2000  │ IM-1    │ 8,202   │ 13,053,952   │ +57.0%    │ -59.4%      │ 0.351       │ 539.5           │
-│ repeated  │ Tape / Brotli only               │ 2000  │ IM-1    │ 8,210   │ 13,053,952   │ +57.2%    │ -59.4%      │ 0.448       │ 627.0           │
-│ repeated  │ Tape / Brotli + dedupe           │ 2000  │ IM+359  │ 22,784  │ 1,695,744    │ +336.2%   │ +79.3%      │ 0.201       │ 122.7           │
-│ repeated  │ Tape / Brotli + dictionary       │ 2000  │ IM+361  │ 22,984  │ 1,695,744    │ +340.0%   │ +79.3%      │ 0.159       │ 117.2           │
-│ repeated  │ Tape / fast Deflate + dictionary │ 2000  │ IM+348  │ 21,733  │ 1,695,744    │ +316.1%   │ +79.3%      │ 0.159       │ 120.6           │
-│ repeated  │ Tape / dense Brotli + dictionary │ 2000  │ IM+375  │ 24,370  │ 1,695,744    │ +366.6%   │ +79.3%      │ 0.202       │ 128.8           │
-│ repeated  │ Tape / text pages (default)      │ 2000  │ IM+356  │ 22,531  │ 1,695,744    │ +331.4%   │ +79.3%      │ 0.160       │ 119.8           │
-│ repeated  │ Tape / denser text pages         │ 2000  │ IM+387  │ 25,661  │ 1,695,744    │ +391.3%   │ +79.3%      │ 0.219       │ 132.2           │
-│ repeated  │ Tape / smaller text pages        │ 2000  │ IM+363  │ 23,161  │ 1,695,744    │ +343.4%   │ +79.3%      │ 0.158       │ 123.7           │
-│ repeated  │ Tape / Deflate text pages        │ 2000  │ IM+360  │ 22,900  │ 1,695,744    │ +338.4%   │ +79.3%      │ 0.157       │ 114.8           │
-│ unique    │ Tape / no compression or dedupe  │ 2000  │ IM-2    │ 7,817   │ 13,053,952   │ +52.6%    │ -59.4%      │ 0.486       │ 632.4           │
-│ unique    │ Tape / dedupe only               │ 2000  │ IM+2    │ 8,503   │ 13,053,952   │ +65.9%    │ -59.4%      │ 0.458       │ 611.9           │
-│ unique    │ Tape / Deflate only              │ 2000  │ IM-1    │ 8,078   │ 13,053,952   │ +57.6%    │ -59.4%      │ 0.523       │ 652.8           │
-│ unique    │ Tape / Brotli only               │ 2000  │ IM+3    │ 8,605   │ 13,053,952   │ +67.9%    │ -59.4%      │ 0.471       │ 635.0           │
-│ unique    │ Tape / Brotli + dedupe           │ 2000  │ IM+2    │ 8,460   │ 13,053,952   │ +65.1%    │ -59.4%      │ 0.539       │ 684.8           │
-│ unique    │ Tape / Brotli + dictionary       │ 2000  │ IM+1    │ 8,260   │ 13,053,952   │ +61.2%    │ -59.4%      │ 0.442       │ 560.9           │
-│ unique    │ Tape / fast Deflate + dictionary │ 2000  │ IM+4    │ 8,760   │ 13,053,952   │ +70.9%    │ -59.4%      │ 0.489       │ 645.0           │
-│ unique    │ Tape / dense Brotli + dictionary │ 2000  │ IM+1    │ 8,280   │ 13,053,952   │ +61.6%    │ -59.4%      │ 0.514       │ 635.2           │
-│ unique    │ Tape / text pages (default)      │ 2000  │ IM+2    │ 8,454   │ 13,053,952   │ +65.0%    │ -59.4%      │ 0.454       │ 605.3           │
-│ unique    │ Tape / denser text pages         │ 2000  │ IM+1    │ 8,278   │ 13,053,952   │ +61.6%    │ -59.4%      │ 0.506       │ 640.1           │
-│ unique    │ Tape / smaller text pages        │ 2000  │ IM-1    │ 8,064   │ 13,053,952   │ +57.4%    │ -59.4%      │ 0.509       │ 597.4           │
-│ unique    │ Tape / Deflate text pages        │ 2000  │ IM-1    │ 7,957   │ 13,053,952   │ +55.3%    │ -59.4%      │ 0.413       │ 617.2           │
-└───────────┴──────────────────────────────────┴───────┴─────────┴─────────┴──────────────┴───────────┴─────────────┴─────────────┴─────────────────┘
+┌───────────┬──────────────────────────────────┬───────┬─────────┬──────────────┬──────────────┬───────────┬─────────────┬─────────────┬─────────────────┬──────────┬──────────────────┐
+│ Workload  │ Mode                             │ Files │ IM      │ Read files/s │ 4 KiB alloc. │ Read gain │ Space saved │ Seek p95 ms │ Open + seeks ms │ Write ms │ Flushed write ms │
+├───────────┼──────────────────────────────────┼───────┼─────────┼──────────────┼──────────────┼───────────┼─────────────┼─────────────┼─────────────────┼──────────┼──────────────────┤
+│ dataset-1 │ Tape / no compression or dedupe  │ 2000  │ IM-54   │ 3,541        │ 32,157,696   │ -18.0%    │ -292.6%     │ 0.686       │ 1052.6          │ 1974.2   │ 1974.2           │
+│ dataset-1 │ Tape / dedupe only               │ 2000  │ IM-42   │ 4,357        │ 24,199,168   │ +0.9%     │ -195.4%     │ 1.404       │ 1216.3          │ 2114.6   │ 2114.6           │
+│ dataset-1 │ Tape / Deflate only              │ 2000  │ IM-1    │ 5,882        │ 11,362,304   │ +36.2%    │ -38.7%      │ 0.576       │ 779.8           │ 1365.6   │ 1365.6           │
+│ dataset-1 │ Tape / Brotli only               │ 2000  │ IM-6    │ 5,267        │ 11,190,272   │ +22.0%    │ -36.6%      │ 0.656       │ 809.7           │ 1376.0   │ 1376.0           │
+│ dataset-1 │ Tape / Brotli + dedupe           │ 2000  │ IM-2    │ 5,627        │ 11,190,272   │ +30.3%    │ -36.6%      │ 0.609       │ 778.5           │ 1529.6   │ 1529.6           │
+│ dataset-1 │ Tape / Brotli + dictionary       │ 2000  │ IM+11   │ 6,027        │ 9,203,712    │ +39.6%    │ -12.3%      │ 0.635       │ 773.7           │ 1807.0   │ 1807.0           │
+│ dataset-1 │ Tape / fast Deflate + dictionary │ 2000  │ IM+2    │ 5,580        │ 10,244,096   │ +29.2%    │ -25.1%      │ 0.545       │ 717.6           │ 1706.5   │ 1706.5           │
+│ dataset-1 │ Tape / dense Brotli + dictionary │ 2000  │ IM+17   │ 6,560        │ 9,150,464    │ +51.9%    │ -11.7%      │ 0.481       │ 681.2           │ 7487.8   │ 7487.8           │
+│ dataset-1 │ Tape / text pages (default)      │ 2000  │ IM+84   │ 10,333       │ 5,799,936    │ +139.3%   │ +29.2%      │ 0.084       │ 225.6           │ 786.2    │ 786.2            │
+│ dataset-1 │ Tape / denser text pages         │ 2000  │ IM+85   │ 9,841        │ 5,427,200    │ +127.9%   │ +33.8%      │ 0.058       │ 221.6           │ 1012.8   │ 1012.8           │
+│ dataset-1 │ Tape / smaller text pages        │ 2000  │ IM+73   │ 10,144       │ 6,414,336    │ +134.9%   │ +21.7%      │ 0.045       │ 225.1           │ 750.6    │ 750.6            │
+│ dataset-1 │ Tape / Deflate text pages        │ 2000  │ IM+74   │ 10,292       │ 6,434,816    │ +138.4%   │ +21.4%      │ 0.050       │ 213.2           │ 648.1    │ 648.1            │
+│ dataset-2 │ Tape / no compression or dedupe  │ 2000  │ IM-54   │ 4,111        │ 32,423,936   │ -16.7%    │ -295.8%     │ 0.630       │ 905.8           │ 1893.5   │ 1893.5           │
+│ dataset-2 │ Tape / dedupe only               │ 2000  │ IM-46   │ 4,307        │ 24,395,776   │ -12.7%    │ -197.8%     │ 0.981       │ 1035.5          │ 1922.9   │ 1922.9           │
+│ dataset-2 │ Tape / Deflate only              │ 2000  │ IM-6    │ 6,094        │ 11,448,320   │ +23.5%    │ -39.8%      │ 0.628       │ 784.3           │ 1164.2   │ 1164.2           │
+│ dataset-2 │ Tape / Brotli only               │ 2000  │ IM-10   │ 5,466        │ 11,276,288   │ +10.8%    │ -37.6%      │ 0.526       │ 733.8           │ 1538.2   │ 1538.2           │
+│ dataset-2 │ Tape / Brotli + dedupe           │ 2000  │ IM-9    │ 5,686        │ 11,276,288   │ +15.2%    │ -37.6%      │ 0.611       │ 749.2           │ 1537.5   │ 1537.5           │
+│ dataset-2 │ Tape / Brotli + dictionary       │ 2000  │ IM+5    │ 6,129        │ 9,236,480    │ +24.2%    │ -12.8%      │ 0.572       │ 729.0           │ 1857.9   │ 1857.9           │
+│ dataset-2 │ Tape / fast Deflate + dictionary │ 2000  │ IM-3    │ 5,790        │ 10,252,288   │ +17.3%    │ -25.1%      │ 0.602       │ 747.2           │ 1516.1   │ 1516.1           │
+│ dataset-2 │ Tape / dense Brotli + dictionary │ 2000  │ IM+4    │ 6,002        │ 9,166,848    │ +21.6%    │ -11.9%      │ 0.498       │ 703.0           │ 7121.6   │ 7121.6           │
+│ dataset-2 │ Tape / text pages (default)      │ 2000  │ IM+70   │ 10,108       │ 5,828,608    │ +104.8%   │ +28.9%      │ 0.050       │ 211.4           │ 690.8    │ 690.8            │
+│ dataset-2 │ Tape / denser text pages         │ 2000  │ IM+81   │ 10,759       │ 5,451,776    │ +118.0%   │ +33.5%      │ 0.048       │ 196.9           │ 914.8    │ 914.8            │
+│ dataset-2 │ Tape / smaller text pages        │ 2000  │ IM+56   │ 9,486        │ 6,471,680    │ +92.2%    │ +21.0%      │ 0.044       │ 222.1           │ 751.0    │ 751.0            │
+│ dataset-2 │ Tape / Deflate text pages        │ 2000  │ IM+69   │ 11,162       │ 6,459,392    │ +126.2%   │ +21.1%      │ 0.047       │ 219.2           │ 735.1    │ 735.1            │
+│ dataset-3 │ Tape / no compression or dedupe  │ 2000  │ IM-54   │ 4,073        │ 31,739,904   │ -17.7%    │ -287.4%     │ 0.611       │ 910.1           │ 1724.0   │ 1724.0           │
+│ dataset-3 │ Tape / dedupe only               │ 2000  │ IM-44   │ 4,617        │ 24,104,960   │ -6.7%     │ -194.3%     │ 0.976       │ 1008.5          │ 1865.1   │ 1865.1           │
+│ dataset-3 │ Tape / Deflate only              │ 2000  │ IM-4    │ 6,209        │ 11,268,096   │ +25.5%    │ -37.5%      │ 0.609       │ 728.5           │ 1234.4   │ 1234.4           │
+│ dataset-3 │ Tape / Brotli only               │ 2000  │ IM-7    │ 5,795        │ 11,096,064   │ +17.1%    │ -35.5%      │ 0.584       │ 729.4           │ 1304.3   │ 1304.3           │
+│ dataset-3 │ Tape / Brotli + dedupe           │ 2000  │ IM-9    │ 5,585        │ 11,096,064   │ +12.9%    │ -35.5%      │ 0.555       │ 750.0           │ 1574.4   │ 1574.4           │
+│ dataset-3 │ Tape / Brotli + dictionary       │ 2000  │ IM+3    │ 5,910        │ 9,154,560    │ +19.5%    │ -11.8%      │ 0.538       │ 734.7           │ 1638.7   │ 1638.7           │
+│ dataset-3 │ Tape / fast Deflate + dictionary │ 2000  │ IM-2    │ 5,863        │ 10,203,136   │ +18.5%    │ -24.6%      │ 0.509       │ 753.2           │ 1575.0   │ 1575.0           │
+│ dataset-3 │ Tape / dense Brotli + dictionary │ 2000  │ IM+5    │ 6,031        │ 9,089,024    │ +21.9%    │ -10.9%      │ 0.812       │ 815.8           │ 7109.9   │ 7109.9           │
+│ dataset-3 │ Tape / text pages (default)      │ 2000  │ IM+72   │ 10,276       │ 5,775,360    │ +107.7%   │ +29.5%      │ 0.052       │ 217.6           │ 756.9    │ 756.9            │
+│ dataset-3 │ Tape / denser text pages         │ 2000  │ IM+75   │ 10,041       │ 5,414,912    │ +103.0%   │ +33.9%      │ 0.047       │ 216.1           │ 977.0    │ 977.0            │
+│ dataset-3 │ Tape / smaller text pages        │ 2000  │ IM+64   │ 10,384       │ 6,414,336    │ +109.9%   │ +21.7%      │ 0.049       │ 238.1           │ 850.0    │ 850.0            │
+│ dataset-3 │ Tape / Deflate text pages        │ 2000  │ IM+59   │ 9,732        │ 6,410,240    │ +96.7%    │ +21.8%      │ 0.082       │ 252.6           │ 782.1    │ 782.1            │
+│ tiny      │ Tape / no compression or dedupe  │ 2000  │ IM+569  │ 39,084       │ 1,355,776    │ +640.9%   │ +83.5%      │ 0.175       │ 84.3            │ 271.8    │ 271.8            │
+│ tiny      │ Tape / dedupe only               │ 2000  │ IM+559  │ 37,897       │ 1,355,776    │ +618.4%   │ +83.5%      │ 0.137       │ 76.5            │ 330.2    │ 330.2            │
+│ tiny      │ Tape / Deflate only              │ 2000  │ IM+559  │ 37,909       │ 1,355,776    │ +618.6%   │ +83.5%      │ 0.138       │ 82.4            │ 390.3    │ 390.3            │
+│ tiny      │ Tape / Brotli only               │ 2000  │ IM+560  │ 38,011       │ 1,355,776    │ +620.6%   │ +83.5%      │ 0.134       │ 63.0            │ 456.0    │ 456.0            │
+│ tiny      │ Tape / Brotli + dedupe           │ 2000  │ IM+531  │ 34,777       │ 1,355,776    │ +559.3%   │ +83.5%      │ 0.139       │ 80.5            │ 444.8    │ 444.8            │
+│ tiny      │ Tape / Brotli + dictionary       │ 2000  │ IM+351  │ 13,429       │ 1,024,000    │ +154.6%   │ +87.5%      │ 0.200       │ 161.1           │ 600.3    │ 600.3            │
+│ tiny      │ Tape / fast Deflate + dictionary │ 2000  │ IM+359  │ 13,683       │ 1,007,616    │ +159.4%   │ +87.7%      │ 0.161       │ 155.1           │ 535.6    │ 535.6            │
+│ tiny      │ Tape / dense Brotli + dictionary │ 2000  │ IM+364  │ 14,219       │ 1,024,000    │ +169.6%   │ +87.5%      │ 0.163       │ 156.8           │ 1229.5   │ 1229.5           │
+│ tiny      │ Tape / text pages (default)      │ 2000  │ IM+1161 │ 44,869       │ 438,272      │ +750.6%   │ +94.7%      │ 0.021       │ 45.5            │ 152.6    │ 152.6            │
+│ tiny      │ Tape / denser text pages         │ 2000  │ IM+1248 │ 49,852       │ 425,984      │ +845.0%   │ +94.8%      │ 0.021       │ 47.8            │ 215.7    │ 215.7            │
+│ tiny      │ Tape / smaller text pages        │ 2000  │ IM+1020 │ 42,006       │ 520,192      │ +696.3%   │ +93.7%      │ 0.022       │ 54.5            │ 163.3    │ 163.3            │
+│ tiny      │ Tape / Deflate text pages        │ 2000  │ IM+1176 │ 52,354       │ 499,712      │ +892.5%   │ +93.9%      │ 0.020       │ 45.5            │ 156.5    │ 156.5            │
+│ repeated  │ Tape / no compression or dedupe  │ 2000  │ IM-6    │ 8,171        │ 13,053,952   │ +41.1%    │ -59.4%      │ 0.526       │ 647.9           │ 923.6    │ 923.6            │
+│ repeated  │ Tape / dedupe only               │ 2000  │ IM+362  │ 25,582       │ 1,695,744    │ +341.7%   │ +79.3%      │ 0.159       │ 115.2           │ 417.3    │ 417.3            │
+│ repeated  │ Tape / Deflate only              │ 2000  │ IM-5    │ 8,287        │ 13,053,952   │ +43.1%    │ -59.4%      │ 0.682       │ 698.4           │ 1204.0   │ 1204.0           │
+│ repeated  │ Tape / Brotli only               │ 2000  │ IM-7    │ 8,010        │ 13,053,952   │ +38.3%    │ -59.4%      │ 0.478       │ 629.3           │ 1289.5   │ 1289.5           │
+│ repeated  │ Tape / Brotli + dedupe           │ 2000  │ IM+340  │ 23,201       │ 1,695,744    │ +300.6%   │ +79.3%      │ 0.168       │ 119.8           │ 732.5    │ 732.5            │
+│ repeated  │ Tape / Brotli + dictionary       │ 2000  │ IM+338  │ 22,970       │ 1,695,744    │ +296.6%   │ +79.3%      │ 0.158       │ 113.2           │ 687.1    │ 687.1            │
+│ repeated  │ Tape / fast Deflate + dictionary │ 2000  │ IM+359  │ 25,226       │ 1,695,744    │ +335.6%   │ +79.3%      │ 0.163       │ 116.4           │ 639.9    │ 639.9            │
+│ repeated  │ Tape / dense Brotli + dictionary │ 2000  │ IM+356  │ 24,977       │ 1,695,744    │ +331.3%   │ +79.3%      │ 0.152       │ 113.8           │ 3287.2   │ 3287.2           │
+│ repeated  │ Tape / text pages (default)      │ 2000  │ IM+361  │ 25,486       │ 1,695,744    │ +340.0%   │ +79.3%      │ 0.154       │ 111.5           │ 688.7    │ 688.7            │
+│ repeated  │ Tape / denser text pages         │ 2000  │ IM+349  │ 24,148       │ 1,695,744    │ +316.9%   │ +79.3%      │ 0.159       │ 119.7           │ 2381.1   │ 2381.1           │
+│ repeated  │ Tape / smaller text pages        │ 2000  │ IM+333  │ 22,512       │ 1,695,744    │ +288.7%   │ +79.3%      │ 0.156       │ 129.1           │ 740.7    │ 740.7            │
+│ repeated  │ Tape / Deflate text pages        │ 2000  │ IM+332  │ 22,392       │ 1,695,744    │ +286.6%   │ +79.3%      │ 0.153       │ 110.6           │ 675.7    │ 675.7            │
+│ unique    │ Tape / no compression or dedupe  │ 2000  │ IM+83   │ 7,928        │ 13,053,952   │ +435.5%   │ -59.4%      │ 0.571       │ 684.5           │ 888.3    │ 888.3            │
+│ unique    │ Tape / dedupe only               │ 2000  │ IM+81   │ 7,745        │ 13,053,952   │ +423.1%   │ -59.4%      │ 0.514       │ 634.3           │ 1181.4   │ 1181.4           │
+│ unique    │ Tape / Deflate only              │ 2000  │ IM+87   │ 8,225        │ 13,053,952   │ +455.6%   │ -59.4%      │ 0.539       │ 656.6           │ 1167.4   │ 1167.4           │
+│ unique    │ Tape / Brotli only               │ 2000  │ IM+93   │ 8,766        │ 13,053,952   │ +492.1%   │ -59.4%      │ 0.495       │ 629.2           │ 1215.0   │ 1215.0           │
+│ unique    │ Tape / Brotli + dedupe           │ 2000  │ IM+82   │ 7,788        │ 13,053,952   │ +426.1%   │ -59.4%      │ 0.436       │ 603.7           │ 1575.8   │ 1575.8           │
+│ unique    │ Tape / Brotli + dictionary       │ 2000  │ IM+91   │ 8,602        │ 13,053,952   │ +481.0%   │ -59.4%      │ 0.426       │ 605.0           │ 1598.9   │ 1598.9           │
+│ unique    │ Tape / fast Deflate + dictionary │ 2000  │ IM+91   │ 8,601        │ 13,053,952   │ +481.0%   │ -59.4%      │ 0.538       │ 658.8           │ 1484.7   │ 1484.7           │
+│ unique    │ Tape / dense Brotli + dictionary │ 2000  │ IM+91   │ 8,631        │ 13,053,952   │ +483.0%   │ -59.4%      │ 0.485       │ 673.5           │ 4260.3   │ 4260.3           │
+│ unique    │ Tape / text pages (default)      │ 2000  │ IM+88   │ 8,316        │ 13,053,952   │ +461.7%   │ -59.4%      │ 0.459       │ 642.2           │ 1585.4   │ 1585.4           │
+│ unique    │ Tape / denser text pages         │ 2000  │ IM+88   │ 8,310        │ 13,053,952   │ +461.3%   │ -59.4%      │ 0.443       │ 607.9           │ 3187.6   │ 3187.6           │
+│ unique    │ Tape / smaller text pages        │ 2000  │ IM+91   │ 8,572        │ 13,053,952   │ +479.0%   │ -59.4%      │ 0.460       │ 610.2           │ 1673.4   │ 1673.4           │
+│ unique    │ Tape / Deflate text pages        │ 2000  │ IM+85   │ 8,064        │ 13,053,952   │ +444.7%   │ -59.4%      │ 0.524       │ 663.5           │ 1607.2   │ 1607.2           │
+└───────────┴──────────────────────────────────┴───────┴─────────┴──────────────┴──────────────┴───────────┴─────────────┴─────────────┴─────────────────┴──────────┴──────────────────┘
+
+APPEND TEST — ONE ADD AND ONE DELETE ON THE 2,000-FILE dataset-1 TAPE
+┌──────────────┬───────────┬────────────────┐
+│ Mode         │ Append ms │ Bytes appended │
+├──────────────┼───────────┼────────────────┤
+│ No parity    │ 173.0     │ 6,160          │
+│ Reed–Solomon │ 195.2     │ 6,160          │
+└──────────────┴───────────┴────────────────┘
