@@ -8,7 +8,7 @@ const { TapeDB } = require('./tape-db')
 
 const help = `Usage: node tape-db-cli.js <tape> <command> [arguments]
 
-  init [--no-parity] [--utf16le]       Create an empty tape
+  init [--no-parity]                   Create an empty tape
   info                                 Show status
   collections                          List collections
   get <collection> <id>                Look up one document
@@ -108,8 +108,7 @@ async function run([file, command, ...args]) {
 	if (!command) throw new Error('missing command; run with --help')
 	const [collection, id, input] = args
 	const readOnly = ['info', 'collections', 'get', 'find', 'aggregate', 'export'].includes(command)
-	const db = TapeDB.open(file, { readOnly, create: command === 'init', redundancy: command !== 'init' || !args.includes('--no-parity'),
-		rowEncoding: command === 'init' && args.includes('--utf16le') ? 'utf16le' : 'utf8' })
+	const db = TapeDB.open(file, { readOnly, create: command === 'init', redundancy: command !== 'init' || !args.includes('--no-parity') })
 	try {
 		let result
 		switch (command) {

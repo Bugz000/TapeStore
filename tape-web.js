@@ -86,6 +86,7 @@ async function route(db, request, response, url) {
 		case 'POST /api/flush': return send(response, db.flush())
 		case 'POST /api/discard': return send(response, db.discard())
 		case 'POST /api/verify': return send(response, db.verify())
+		case 'POST /api/repair': return send(response, db.repair())
 		case 'POST /api/compact': return send(response, db.compact())
 		case 'GET /api/export': {
 			db.find(collection, { limit: 1 })
@@ -148,7 +149,7 @@ function makeServer(db) {
 
 function run([file, ...args]) {
 	if (!file || file === '--help') {
-		console.log('Usage: node tape-web.js <tape> [--port 8787] [--create] [--read-only] [--no-parity] [--utf16le]')
+		console.log('Usage: node tape-web.js <tape> [--port 8787] [--create] [--read-only] [--no-parity]')
 		return
 	}
 	let port = 8787
@@ -158,7 +159,7 @@ function run([file, ...args]) {
 		else if (args[i] === '--create') options.create = true
 		else if (args[i] === '--read-only') options.readOnly = true
 		else if (args[i] === '--no-parity') options.redundancy = false
-		else if (args[i] === '--utf16le') options.rowEncoding = 'utf16le'
+		else if (args[i] === '--utf16le') continue // Compatibility with older launch commands.
 		else throw new Error('unknown option ' + args[i])
 	}
 	if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('port must be an integer from 0 to 65535')

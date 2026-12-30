@@ -52,9 +52,31 @@ const NO_PARITY_ROW_BYTES = 3 * TAPE_SYMBOL_BYTES
 const NO_PARITY_FLAG = 0x80000000
 const WINDOW_GROUPS = 16
 
-function rowLayout(encoding = 'utf8') {
-	if (!Object.hasOwn(ROW_LAYOUTS, encoding)) throw new Error('rowEncoding must be utf8 or utf16le')
-	return ROW_LAYOUTS[encoding]
+function writeBraille16(row, cells) {
+	let offset = 0
+	for (const cell of cells) for (const value of cell) {
+		row[offset++] = value
+		row[offset++] = 0x28
+	}
+	row.writeUInt16LE(TAPE_NEWLINE, offset)
+}
+
+function writeLegacyBraille8(row, cells) {
+	let offset = 0
+	for (const cell of cells) for (const value of cell) {
+		row[offset++] = 0xe2
+		row[offset++] = 0xa0 | (value >> 6)
+		row[offset++] = 0x80 | (value & 63)
+	}
+	row[offset] = TAPE_NEWLINE
+}
+
+function physicalAccounting(layout, rows, sourceBytes, indexBytes, redundant, physicalBytes = rows * layout.bytes) {
+	const padding = rows * (redundant ? ROW_DATA_BYTES : NO_PARITY_ROW_BYTES) - sourceBytes
+	return { packed_frames: sourceBytes - indexBytes, packed_index: indexBytes, padding,
+		parity: redundant ? rows * TAPE_SYMBOL_BYTES : 0, row_metadata: rows * ROW_METADATA_BYTES,
+		unicode_expansion: rows * (layout.newlineOffset - TAPE_ROW_CHARS), newlines: rows * (layout.bytes - layout.newlineOffset),
+		physical_byte_delta: physicalBytes - rows * layout.bytes }
 }
 
 function physicalGroup(group, groupCount) { return (group + Math.floor(groupCount / 2)) % groupCount }
@@ -988,7 +1010,7 @@ class TapeStore {
 		this.filePath = path.resolve(filePath)
 		this.fd = fd
 		this.options = options
-		this.rowLayout = rowLayout(options.rowEncoding)
+		this.rowLayout = ROW_LAYOUTS.utf16le
 		this.readOnly = options.readOnly === true
 		this.closed = false
 		this.pending = new Map()
@@ -1081,23 +1103,10 @@ class TapeStore {
 		return meta
 	}
 
-	static _rowBuffer(archiveId, group, rowPosition, sourceLength, indexOffset, firstData, secondData, thirdCell, redundant = true, layout = ROW_LAYOUTS.utf8) {
+	static _rowBuffer(archiveId, group, rowPosition, sourceLength, indexOffset, firstData, secondData, thirdCell, redundant, layout, writeRow) {
 		const metadata = TapeStore._makeMeta(archiveId, group, rowPosition, sourceLength, indexOffset, firstData, secondData, thirdCell, redundant)
 		const row = Buffer.allocUnsafe(layout.bytes)
-		let offset = 0
-		for (const bytes of [firstData, secondData, thirdCell, metadata]) for (const value of bytes) {
-			if (layout.encoding === 'utf16le') {
-				row[offset++] = value
-				row[offset++] = 0x28
-			} else {
-				row[offset++] = 0xe2
-				row[offset++] = 0xa0 | (value >> 6)
-				row[offset++] = 0x80 | (value & 63)
-			}
-		}
-		if (offset !== layout.newlineOffset) throw new Error('encoded tape row is not exactly 128 characters')
-		if (layout.encoding === 'utf16le') row.writeUInt16LE(TAPE_NEWLINE, offset)
-		else row[offset] = TAPE_NEWLINE
+		writeRow(row, [firstData, secondData, thirdCell, metadata])
 		return row
 	}
 
@@ -1350,10 +1359,10 @@ class TapeStore {
 		try { fs.rmSync(context.sourceSpool, { force: true }) } catch {}
 	}
 
-	static _finishWriter(context) {
+	static _finishWriter(context, layout = ROW_LAYOUTS.utf16le) {
 		const { absolute, options } = context
-		const layout = rowLayout(options.rowEncoding)
 		const rowBytes = layout.bytes
+		const writeRow = layout === ROW_LAYOUTS.utf16le ? writeBraille16 : writeLegacyBraille8
 		let outputFd = null
 		let outputCreated = false
 		let success = false
@@ -1421,7 +1430,7 @@ class TapeStore {
 					const parity = redundant ? makeParity(data, TAPE_SYMBOL_BYTES) : null
 					for (let stripe = 0; stripe < PARITY_SHARDS; stripe++) {
 						const cell = stripe * cellsPerRow
-						TapeStore._rowBuffer(archiveId, group, stripe, sourceLength, indexOffset, data[cell], data[cell + 1], redundant ? parity[stripe] : data[cell + 2], redundant, layout)
+						TapeStore._rowBuffer(archiveId, group, stripe, sourceLength, indexOffset, data[cell], data[cell + 1], redundant ? parity[stripe] : data[cell + 2], redundant, layout, writeRow)
 							.copy(window, (stripe * count + i) * rowBytes)
 					}
 				}
@@ -1438,6 +1447,7 @@ class TapeStore {
 				frame_metadata_bytes: context.frameMetadataBytes, packed_index_bytes: indexBlock.length, dictionary_bytes: context.dictionaryBytes,
 				packed_payload_bytes: indexOffset - context.standaloneMetadataBytes - context.dictionaryBytes - context.pagesWritten * FRAME_HEADER_BYTES,
 				row_encoding: layout.encoding, row_bytes: rowBytes,
+				physical_accounting: physicalAccounting(layout, rowCount, sourceLength, indexBlock.length, redundant),
 				index_layout: indexMarker === 'IDXI' ? 'implicit' : 'classic',
 				pages: context.pagesWritten, directory_pages: context.directoryPagesWritten, json_column_pages: context.jsonColumnPages,
 				page_path_references: context.pagePathReferences,
@@ -1458,11 +1468,11 @@ class TapeStore {
 		}
 	}
 
-	static _writeTape(filePath, records, options = {}) {
+	static _writeTape(filePath, records, options = {}, layout = ROW_LAYOUTS.utf16le) {
 		const context = TapeStore._beginWriter(filePath, options)
 		try {
 			for (const item of records) TapeStore._queueRecord(context, item)
-			return TapeStore._finishWriter(context)
+			return TapeStore._finishWriter(context, layout)
 		} catch (error) {
 			TapeStore._abortWriter(context)
 			throw error
@@ -1520,6 +1530,52 @@ class TapeStore {
 			const buffer = Buffer.allocUnsafe(count * layout.bytes)
 			return buffer.subarray(0, readInto(fd, buffer, buffer.length, 0)).toString(layout.encoding)
 		} finally { fs.closeSync(fd) }
+	}
+
+	static migrateLegacy(source, destination) {
+		const input = TapeStore.open(source, { readOnly: true, prefetchPages: false })
+		const target = path.resolve(destination)
+		const stage = target + '.migrate-' + crypto.randomUUID() + '.tmp'
+		let output
+		try {
+			if (input.rowLayout !== ROW_LAYOUTS.utf8) throw new Error('source is already UTF-16LE')
+			if (fs.existsSync(target)) throw new Error('migration destination already exists')
+			const audit = input.verify()
+			if (!audit.repairable || audit.damaged_cells || audit.missing_rows || input.openSize !== audit.rows * TAPE_ROW_BYTES) {
+				throw new Error('repair the legacy tape before migrating')
+			}
+			output = fs.openSync(stage, 'wx')
+			const rowsPerBatch = 256
+			const bytes = Buffer.allocUnsafe(TAPE_ROW_BYTES * rowsPerBatch)
+			for (let offset = 0; offset < input.openSize;) {
+				const size = Math.min(bytes.length, input.openSize - offset)
+				if (readInto(input.fd, bytes, size, offset) !== size) throw new Error('legacy tape ended during migration')
+				const text = bytes.toString('utf8', 0, size)
+				if (!/^(?:[\u2800-\u28ff]{128}\n)+$/.test(text)) throw new Error('legacy tape has invalid row text')
+				writeAll(output, Buffer.from(text, 'utf16le'), null)
+				offset += size
+			}
+			fs.fsyncSync(output)
+			fs.closeSync(output)
+			output = undefined
+			const check = TapeStore.open(stage, { readOnly: true, prefetchPages: false })
+			try {
+				const result = check.verify()
+				const oldParts = input.segments || [input]
+				const newParts = check.segments || [check]
+				if (!result.repairable || result.damaged_cells || result.missing_rows || check.rowLayout !== ROW_LAYOUTS.utf16le ||
+					newParts.length !== oldParts.length || newParts.some((part, i) => part.indexDigest !== oldParts[i].indexDigest)) {
+					throw new Error('migration output failed verification')
+				}
+				input._checkWriteSnapshot()
+				fs.linkSync(stage, target)
+				return { source_bytes: input.openSize, tape_bytes: check.openSize, rows: result.rows, segments: newParts.length }
+			} finally { check.close(false) }
+		} finally {
+			if (output !== undefined) fs.closeSync(output)
+			fs.rmSync(stage, { force: true })
+			input.close(false)
+		}
 	}
 
 	_openSegments() {
@@ -1717,7 +1773,7 @@ class TapeStore {
 		return window
 	}
 
-	_readGroup(group, report, checkParity = false) {
+	_readGroup(group, report, checkParity = false, repair) {
 		const { redundant, groupCount, groupBytes } = this.info
 		const cellsPerRow = redundant ? 2 : 3
 		const physical = physicalGroup(group, groupCount)
@@ -1740,7 +1796,7 @@ class TapeStore {
 					this.aligned = false
 					this._scanRows()
 					this.windows.clear()
-					return this._readGroup(group, report, checkParity)
+					return this._readGroup(group, report, checkParity, repair)
 				}
 				continue
 			}
@@ -1760,6 +1816,7 @@ class TapeStore {
 		}
 		if (bad.length && !checkParity) return this._readGroup(group, report, true)
 		if (bad.length && !repairGroup(group, shards, bad, report)) throw new Error(report.error)
+		if (bad.length) repair?.(shards, bad)
 		return Buffer.concat(redundant ? shards.slice(0, DATA_SHARDS) : shards, groupBytes)
 	}
 
@@ -1937,7 +1994,13 @@ class TapeStore {
 		this.assertOpen()
 		const parts = this.segments || [this]
 		const modes = new Set(parts.map(part => part._redundant() ? 'reed-solomon' : 'none'))
-		return { format_version: this.formatVersion, tape_bytes: this.openSize || 0, row_glyphs: TAPE_ROW_CHARS,
+		const accounting = {}
+		for (const part of parts) if (part.info) {
+			const { sourceLength, indexOffset, redundant } = part.info
+			const values = physicalAccounting(part.rowLayout, part.rows.length, sourceLength, sourceLength - indexOffset, redundant, part.end - part.start)
+			for (const [key, value] of Object.entries(values)) accounting[key] = (accounting[key] || 0) + value
+		}
+		return { format_version: this.formatVersion, tape_bytes: this.openSize || 0, row_glyphs: TAPE_ROW_CHARS, physical_accounting: accounting,
 			row_encoding: this.rowLayout.encoding, row_bytes: this.rowLayout.bytes,
 			redundancy: modes.size === 1 ? modes.values().next().value : 'mixed',
 			segments: this.info || this.segments ? parts.length : 0, rows: parts.reduce((count, part) => count + (part.rows?.length || 0), 0),
@@ -2175,6 +2238,70 @@ class TapeStore {
 			physical_byte_delta: this.end - this.start - this.rows.length * this.rowLayout.bytes, ...report, repairable: !report.error }
 	}
 
+	repair(options = {}) {
+		this.assertOpen()
+		if (this.readOnly || this.pending.size) throw new Error('repair requires a writable tape with no staged writes')
+		return this._withWriteLock(() => {
+			const audit = this.verify(options)
+			if (!audit.repairable) throw new Error(audit.error || audit.segments?.find(part => part.error)?.error || 'tape has unrecoverable damage')
+			if (!audit.damaged_cells) return { repaired_rows: 0, repaired_cells: 0, missing_rows: 0, verified: true }
+			return this._repairSlots(audit, options)
+		}, true)
+	}
+
+	_repairSlots(audit, options) {
+		let repairedRows = 0
+		let repairedCells = 0
+		const parts = this.segments || [this]
+		try {
+			for (const [i, part] of parts.entries()) {
+				if (!(audit.segments?.[i] ?? audit).damaged_cells) continue
+				const { archiveId, groupCount, sourceLength, indexOffset } = part.info
+				const layout = part.rowLayout
+				const encode = layout === ROW_LAYOUTS.utf16le ? writeBraille16 : writeLegacyBraille8
+				const fixedOffsets = part.end - part.start === part.rows.length * layout.bytes && !part.rows.reordered.size &&
+					part.rows.runs.every(run => run.offset === part.start + run.first * layout.bytes)
+				const original = Buffer.allocUnsafe(layout.bytes)
+				const report = { damaged_cells: 0, repaired_groups: 0, unrecoverable_groups: 0 }
+				for (let group = 0; group < groupCount; group++) {
+					part._readGroup(group, report, true, (shards, bad) => {
+						const byStripe = new Map()
+						for (const cell of bad) {
+							const stripe = cell < DATA_SHARDS ? cell >>> 1 : cell - DATA_SHARDS
+							byStripe.set(stripe, (byStripe.get(stripe) ?? 0) + 1)
+						}
+						for (const [stripe, cells] of byStripe) {
+							const sequence = rowSequence(group, stripe, groupCount)
+							const found = part._rowOffset(sequence)
+							const offset = found >= 0 ? found : fixedOffsets ? part.start + sequence * layout.bytes : -1
+							if (offset < 0) continue
+							if (readInto(this.fd, original, layout.bytes, offset) !== layout.bytes) throw new Error('tape changed during physical repair')
+							const restored = TapeStore._rowBuffer(archiveId, group, stripe, sourceLength, indexOffset,
+								shards[2 * stripe], shards[2 * stripe + 1], shards[DATA_SHARDS + stripe], true, layout, encode)
+							// Only change erased bytes. An interrupted write cannot damage a healthy cell.
+							for (let at = 0; at < layout.bytes;) {
+								if (original[at] === restored[at]) { at++; continue }
+								const start = at++
+								while (at < layout.bytes && original[at] !== restored[at]) at++
+								writeAll(this.fd, restored.subarray(start, at), offset + start)
+							}
+							repairedRows++
+							repairedCells += cells
+						}
+					})
+					if ((group + 1) % 1024 === 0 || group + 1 === groupCount) options.progress?.({ phase: 'repair', segment: i + 1, groups: group + 1, total_groups: groupCount })
+				}
+			}
+		} finally {
+			fs.fsyncSync(this.fd)
+			this._reload()
+		}
+		const remaining = this.verify(options)
+		if (!remaining.repairable) throw new Error(remaining.error || 'tape failed verification after repair')
+		return { repaired_rows: repairedRows, repaired_cells: repairedCells, missing_rows: remaining.missing_rows,
+			remaining_damaged_cells: remaining.damaged_cells, verified: true }
+	}
+
 	_matchesFrame(meta, { offset, length, pageOffset, frame, record }) {
 		return meta.frameOffset === offset && meta.frameLength === length && meta.pageOffset === pageOffset &&
 			(pageOffset === undefined || meta.pageLength === (record?.rawLength ?? frame.length))
@@ -2225,7 +2352,7 @@ class TapeStore {
 	_replaceLocked(records, extraDirectories) {
 		const temp = this.filePath + '.rewrite-' + process.pid + '-' + crypto.randomBytes(4).toString('hex')
 		const backup = this.filePath + '.previous-' + Date.now()
-		const result = TapeStore._writeTape(temp, records, { ...this.options, extraDirectories, redundancy: this._redundant(), rowEncoding: this.rowLayout.encoding })
+		const result = TapeStore._writeTape(temp, records, { ...this.options, extraDirectories, redundancy: this._redundant() }, this.rowLayout)
 		try { this._checkWriteSnapshot() }
 		catch (error) {
 			fs.rmSync(temp, { force: true })
@@ -2305,7 +2432,7 @@ class TapeStore {
 			const start = this.openSize ?? 0
 			const segmentId = (Number(this.generation) + 1) & 0xffff
 			try {
-				const result = TapeStore._writeTape(temp, records, { ...this.options, extraDirectories: [], segmentId, redundancy: this._redundant(), rowEncoding: this.rowLayout.encoding })
+				const result = TapeStore._writeTape(temp, records, { ...this.options, extraDirectories: [], segmentId, redundancy: this._redundant() }, this.rowLayout)
 				checkTapeSize(this.options, start + result.tape_bytes)
 				const input = fs.openSync(temp, 'r')
 				try {

@@ -6,8 +6,8 @@ const { TapeStore } = require('./tape-store')
 
 const HELP = `Usage: node tape-cli.js <command> <tape> [arguments]
 
-  create <tape> [--no-parity] [--utf16le]           Create an empty tape
-  pack <tape> <directory> [--no-parity] [--utf16le] Archive a directory
+  create <tape> [--no-parity]             Create an empty tape
+  pack <tape> <directory> [--no-parity]   Archive a directory
   ls <tape> [directory] [after]          List up to 1,000 entries
   stat <tape> <path>                     Show indexed metadata
   info <tape>                            Show tape and segment counts
@@ -19,8 +19,9 @@ const HELP = `Usage: node tape-cli.js <command> <tape> [arguments]
   mv <tape> <old-path> <new-path>         Move a file in one transaction
   verify <tape>                          Check rows, parity, index and content
   rebuild-index <tape>                   Reconstruct indexes from frames
-  repair <tape>                          Rewrite recoverable rows and keep a backup
+  repair <tape>                          Restore damaged cells in known physical slots
   compact <tape>                         Repack live files and keep a backup
+  migrate-utf16le <tape> <new-tape>       Verify and convert a healthy legacy tape
   preview <tape> [rows]                  Print the first Braille rows
 
 Parity is on by default. --no-parity keeps integrity checks and omits payload
@@ -36,7 +37,7 @@ async function run([command, file, ...args]) {
 	if (!command || command === '--help' || command === '-h') { console.log(HELP); return }
 	if (!file) throw new Error('missing tape path; run with --help')
 	if (command === 'create' || command === 'pack') {
-		const options = { redundancy: !args.includes('--no-parity'), rowEncoding: args.includes('--utf16le') ? 'utf16le' : 'utf8' }
+		const options = { redundancy: !args.includes('--no-parity') }
 		const inputs = args.filter(arg => arg !== '--no-parity' && arg !== '--utf16le')
 		if (command === 'create') json(TapeStore.bulkLoad(file, [], options))
 		else { requireArgs(inputs, 1); json(await TapeStore.ingestDirectory(inputs[0], file, options)) }
@@ -47,12 +48,17 @@ async function run([command, file, ...args]) {
 		process.stdout.write(TapeStore.preview(file, count))
 		return
 	}
+	if (command === 'migrate-utf16le') {
+		requireArgs(args, 1)
+		json(TapeStore.migrateLegacy(file, args[0]))
+		return
+	}
 	const readOnly = ['ls', 'stat', 'get', 'info', 'extract', 'verify'].includes(command)
 	let store
 	try {
 		try { store = TapeStore.open(file, { readOnly }) }
 		catch (error) {
-			if (!['rebuild-index', 'repair'].includes(command)) {
+			if (command !== 'rebuild-index') {
 				if (command === 'verify') process.exitCode = 2
 				throw error
 			}
@@ -124,6 +130,8 @@ async function run([command, file, ...args]) {
 				break
 			}
 			case 'repair':
+				json(store.repair())
+				break
 			case 'rebuild-index':
 				json(store.rebuildIndex())
 				break

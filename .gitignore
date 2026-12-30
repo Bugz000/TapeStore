@@ -1,10 +1,9 @@
 /dataset/
 /bench/
 /bench_old/
-/prompt.md
+/references/
 *.tmp
 recovery.js
 tapey.tape.previous-1798643255912
 zip.js
-imageprompt.md
 /tapestore-zpaq-100k-benchmark.zip

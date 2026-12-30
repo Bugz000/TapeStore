@@ -12,7 +12,7 @@ const sampleCount = 2000
 const maxBytes = 52_000_000
 const started = performance.now()
 const block = 4096
-const rowBytes = 385
+const rowBytes = 258
 fs.mkdirSync(out, { recursive: true })
 
 const rounded = value => Number(value.toFixed(3))
@@ -202,7 +202,7 @@ function rawWrite(records, flush) {
 
 function geometry(file) {
 	const data = fs.readFileSync(file)
-	if (data.length % rowBytes || !data.toString('utf8').split('\n').slice(0, -1).every(row => /^[\u2800-\u28ff]{128}$/.test(row))) throw new Error('invalid 128-glyph geometry')
+	if (data.length % rowBytes || !data.toString('utf16le').split('\n').slice(0, -1).every(row => /^[\u2800-\u28ff]{128}$/.test(row))) throw new Error('invalid 128-glyph geometry')
 	return data
 }
 function checkRecovery(file, records) {
@@ -216,11 +216,11 @@ function checkRecovery(file, records) {
 	const expected = new Map(records.map(r => [r.path, r.value]))
 	const outcomes = []
 	for (const [kind, recoverable, change] of [
-		['one_data_cell', true, bytes => { bytes[target[0].offset + 2] ^= 1; return bytes }],
-		['sixteen_data_cells', true, bytes => { for (const row of target) bytes[row.offset + 2] ^= 1; return bytes }],
-		['seventeen_data_cells', false, bytes => { for (const row of target) bytes[row.offset + 2] ^= 1; bytes[target[0].offset + 98] ^= 1; return bytes }],
-		['bad_parity', true, bytes => { bytes[target[0].offset + 194] ^= 1; return bytes }],
-		['bad_metadata', true, bytes => { bytes[target[0].offset + 290] ^= 1; return bytes }],
+		['one_data_cell', true, bytes => { bytes[target[0].offset] ^= 1; return bytes }],
+		['sixteen_data_cells', true, bytes => { for (const row of target) bytes[row.offset] ^= 1; return bytes }],
+		['seventeen_data_cells', false, bytes => { for (const row of target) bytes[row.offset] ^= 1; bytes[target[0].offset + 64] ^= 1; return bytes }],
+		['bad_parity', true, bytes => { bytes[target[0].offset + 128] ^= 1; return bytes }],
+		['bad_metadata', true, bytes => { bytes[target[0].offset + 192] ^= 1; return bytes }],
 		['deleted_row', true, bytes => Buffer.concat([bytes.subarray(0, target[0].offset), bytes.subarray(target[0].offset + rowBytes)])],
 		['deleted_32_consecutive_rows', true, bytes => Buffer.concat([bytes.subarray(0, rowBytes), bytes.subarray(33 * rowBytes)])]
 	]) {
@@ -279,7 +279,7 @@ function checkPageRecovery(file, records, redundancy = true) {
 	original.close(false)
 	for (let offset = 0; offset < data.length; offset += rowBytes) {
 		const meta = TapeStore._parseRowMeta(data.subarray(offset, offset + rowBytes))
-		if (meta.group === group && meta.rowPosition === stripe) { data[offset + (within % rowDataBytes) * 3 + 2] ^= 1; break }
+		if (meta.group === group && meta.rowPosition === stripe) { data[offset + (within % rowDataBytes) * 2] ^= 1; break }
 	}
 	const damaged = reset(redundancy ? 'page-recovery.tape' : 'page-no-parity.tape')
 	fs.writeFileSync(damaged, data)
@@ -308,8 +308,8 @@ function checkIndexSalvage() {
 	let damaged = 0
 	for (let offset = 0; offset < data.length; offset += rowBytes) {
 		if (TapeStore._parseRowMeta(data.subarray(offset, offset + rowBytes)).group !== last) continue
-		data[offset + 2] ^= 1
-		if (!damaged++) data[offset + 98] ^= 1
+		data[offset] ^= 1
+		if (!damaged++) data[offset + 64] ^= 1
 	}
 	fs.writeFileSync(file, data)
 	let failed = false
