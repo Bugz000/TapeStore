@@ -76,6 +76,7 @@ function generated(name, count, value) {
 function benchmark(group, variant, baseline) {
 	const { name, records } = group
 	const keep = variant.name === 'paged-text' && (name === 'dataset-1' || name === 'tiny') || name === 'unique' && variant.name === 'raw-payload'
+		|| variant.name === 'paged-text-no-parity' && (name === 'dataset-1' || name === 'tiny')
 	const file = reset(keep ? name + '-' + variant.name + '.tape' : 'working.tape')
 	const packed = timed(() => TapeStore.bulkLoad(file, records, { ...variant.options, maxTapeBytes: maxBytes }))
 	const opened = timed(() => TapeStore.open(file, { readOnly: true }))
@@ -124,6 +125,7 @@ function benchmark(group, variant, baseline) {
 		const p95 = values => [...values].sort((a, b) => a - b)[Math.ceil(values.length * .95) - 1]
 		return {
 			case: name, configuration: variant.name, files: records.length,
+			redundancy: stats.redundancy,
 			im: 'IM' + (improvement >= 0 ? '+' : '') + improvement, im_points: improvement,
 			input_bytes: scanBytes, raw_4k_bytes: baseline.allocatedBytes, raw_4k_padding_bytes: baseline.allocatedBytes - scanBytes,
 			tape_bytes: stats.tape_bytes, tape_4k_bytes: tapeAllocated, allocated_bytes_saved: baseline.allocatedBytes - tapeAllocated,
@@ -136,6 +138,10 @@ function benchmark(group, variant, baseline) {
 			dedupe_blocks: stats.deduplicated_blocks, parity_packed_bytes: stats.parity_bytes, rows: stats.rows,
 			raw_scan_ms: rounded(baseline.scanMs), tape_scan_ms: rounded(scanMs), tape_open_ms: rounded(opened.ms),
 			tape_open_plus_scan_ms: rounded(opened.ms + scanMs), tape_pack_ms: rounded(packed.ms), tape_verify_ms: rounded(verified.ms),
+			raw_write_buffered_ms: rounded(baseline.writeMs), raw_write_flushed_ms: rounded(baseline.flushMs),
+			raw_write_buffered_files_per_s: Math.round(records.length * 1000 / baseline.writeMs),
+			raw_write_flushed_files_per_s: Math.round(records.length * 1000 / baseline.flushMs),
+			tape_pack_files_per_s: Math.round(records.length * 1000 / packed.ms),
 			raw_files_per_s: Math.round(records.length * 1000 / baseline.scanMs),
 			virtual_files_per_s: Math.round(records.length * 1000 / scanMs),
 			raw_read_mib_per_s: rounded(scanBytes * 1000 / baseline.scanMs / 1048576), tape_read_mib_per_s: rounded(scanBytes * 1000 / scanMs / 1048576),
@@ -167,10 +173,30 @@ function baseline(records) {
 		for (const { source, value } of records) if (!fs.readFileSync(source).equals(value)) throw new Error('raw file changed')
 	}
 	scan()
+	const writeMs = rawWrite(records, false)
+	const flushMs = rawWrite(records, true)
 	return {
+		writeMs, flushMs,
 		scanMs: median(Array.from({ length: 3 }, () => timed(scan).ms)),
 		allocatedBytes: records.reduce((sum, r) => sum + allocated(r.value.length), 0),
 		seeks: seekOrder(records).map(record => timed(() => fs.readFileSync(record.source)).ms)
+	}
+}
+
+function rawWrite(records, flush) {
+	const directory = fs.mkdtempSync(path.join(out, 'write-'))
+	const paths = records.map((_, i) => path.join(directory, i + '.bin'))
+	let written = 0
+	try {
+		return timed(() => {
+			for (let i = 0; i < records.length; i++) {
+				written = i + 1
+				fs.writeFileSync(paths[i], records[i].value, { flag: 'wx', flush })
+			}
+		}).ms
+	} finally {
+		for (let i = 0; i < written; i++) fs.rmSync(paths[i], { force: true })
+		fs.rmdirSync(directory)
 	}
 }
 
@@ -219,8 +245,8 @@ function checkRecovery(file, records) {
 	return outcomes
 }
 
-function checkAppend(file) {
-	const target = reset('append-check.tape')
+function checkAppend(file, redundancy = true) {
+	const target = reset(redundancy ? 'append-check.tape' : 'append-check-no-parity.tape')
 	fs.copyFileSync(file, target)
 	const prior = fs.readFileSync(target)
 	const store = TapeStore.open(target)
@@ -233,6 +259,7 @@ function checkAppend(file) {
 	if (!updated.subarray(0, prior.length).equals(prior)) throw new Error('append modified existing bytes')
 	const reopened = TapeStore.open(target)
 	try {
+		if (reopened.describe().redundancy !== (redundancy ? 'reed-solomon' : 'none')) throw new Error('append changed redundancy mode')
 		if (reopened.get(removed) || reopened.get('bench/addition.txt')?.data.toString() !== 'appended record' || !reopened.verify().repairable) throw new Error('appended view failed')
 		reopened.rebuildIndex()
 		if (reopened.get(removed) || !reopened.verify().repairable) throw new Error('rebuild lost deletion marker')
@@ -240,27 +267,32 @@ function checkAppend(file) {
 	return { ...appended.value, append_ms: rounded(appended.ms), prefix_preserved: true, rebuild_preserved_deletion: true }
 }
 
-function checkPageRecovery(file, records) {
+function checkPageRecovery(file, records, redundancy = true) {
 	const data = geometry(file)
 	const original = TapeStore.open(file, { readOnly: true })
-	const indexed = records.map(record => ({ record, item: original.stat(record.path) })).find(({ item }) => item.pageOffset === 0 && item.frameOffset >= 1024)
+	const { groupBytes, rowDataBytes } = original.info
+	const indexed = records.map(record => ({ record, item: original.stat(record.path) })).find(({ item }) => item.pageOffset === 0 && item.frameOffset >= groupBytes)
 	if (!indexed) { original.close(false); return null }
-	const group = Math.floor(indexed.item.frameOffset / 1024)
-	const within = indexed.item.frameOffset % 1024
-	const stripe = Math.floor(within / 64)
+	const group = Math.floor(indexed.item.frameOffset / groupBytes)
+	const within = indexed.item.frameOffset % groupBytes
+	const stripe = Math.floor(within / rowDataBytes)
 	original.close(false)
 	for (let offset = 0; offset < data.length; offset += rowBytes) {
 		const meta = TapeStore._parseRowMeta(data.subarray(offset, offset + rowBytes))
-		if (meta.group === group && meta.rowPosition === stripe) { data[offset + (within % 64) * 3 + 2] ^= 1; break }
+		if (meta.group === group && meta.rowPosition === stripe) { data[offset + (within % rowDataBytes) * 3 + 2] ^= 1; break }
 	}
-	const damaged = reset('page-recovery.tape')
+	const damaged = reset(redundancy ? 'page-recovery.tape' : 'page-no-parity.tape')
 	fs.writeFileSync(damaged, data)
 	const store = TapeStore.open(damaged, { readOnly: true, prefetchPages: false })
 	try {
-		const record = store.get(indexed.record.path)
+		let readError
+		let record
+		try { record = store.get(indexed.record.path) }
+		catch (error) { readError = error.message }
 		const report = store.verify()
-		if (!record?.data.equals(indexed.record.value) || !report.repairable || report.damaged_cells !== 1) throw new Error('packed page did not recover')
-		return { case: 'damaged_text_page_random_read', ...report }
+		if (redundancy && (!record?.data.equals(indexed.record.value) || !report.repairable || report.damaged_cells !== 1)) throw new Error('packed page did not recover')
+		if (!redundancy && (!readError?.includes('no recovery parity') || report.repairable || report.damaged_cells !== 1)) throw new Error('parity-free damage was not rejected')
+		return { case: redundancy ? 'damaged_text_page_random_read' : 'damaged_text_page_without_parity', ...report }
 	} finally { store.close(false) }
 }
 
@@ -298,6 +330,8 @@ const tiny = generated('tiny', sampleCount, i => 'entry ' + i + ': a compact not
 const unique = generated('unique', sampleCount, i => Buffer.concat(Array.from({ length: 32 }, (_, j) => crypto.createHash('sha256').update(i + ':' + j).digest())))
 const cases = [...real, tiny, repeated, unique]
 const variants = [
+	{ name: 'raw-payload-no-parity', options: { compressionMethod: 'none', deduplicateBlocks: false, redundancy: false } },
+	{ name: 'paged-text-no-parity', options: { redundancy: false } },
 	{ name: 'raw-payload', options: { compressionMethod: 'none', deduplicateBlocks: false } },
 	{ name: 'dedupe-only', options: { compressionMethod: 'none' } },
 	{ name: 'deflate', options: { compressionMethod: 'deflate', dictionary: false, deduplicateBlocks: false, pagePacking: false } },
@@ -330,8 +364,18 @@ recovery.push(checkIndexSalvage())
 const pageRecovery = checkPageRecovery(sample, exemplar.records) || checkPageRecovery(path.join(out, 'tiny-paged-text.tape'), tiny.records)
 if (!pageRecovery) throw new Error('no packed page recovery fixture')
 recovery.push(pageRecovery)
+const unprotectedSample = path.join(out, 'benchmark-sample-no-parity-v9.tape')
+fs.copyFileSync(path.join(out, exemplar.name + '-paged-text-no-parity.tape'), unprotectedSample)
+geometry(unprotectedSample)
+const unprotectedDamage = checkPageRecovery(unprotectedSample, exemplar.records, false) ||
+	checkPageRecovery(path.join(out, 'tiny-paged-text-no-parity.tape'), tiny.records, false)
+if (!unprotectedDamage) throw new Error('no parity-free packed page damage fixture')
+recovery.push(unprotectedDamage)
 const append = checkAppend(sample)
+const appendWithoutParity = checkAppend(unprotectedSample, false)
 const modeLabel = {
+	'raw-payload-no-parity': 'Tape / no compression or dedupe',
+	'paged-text-no-parity': 'Tape / text pages',
 	'raw-payload': 'Tape / no compression or dedupe',
 	'dedupe-only': 'Tape / dedupe only',
 	deflate: 'Tape / Deflate only',
@@ -348,21 +392,25 @@ const modeLabel = {
 const baselines = cases.map(group => {
 	const same = results.find(row => row.case === group.name)
 	return { case: same.case, configuration: 'raw-files-baseline', mode: 'RAW FILES (baseline)', files: same.files, im: 'IM+0', im_points: 0,
+		redundancy: 'not-a-tape', raw_write_buffered_ms: same.raw_write_buffered_ms, raw_write_flushed_ms: same.raw_write_flushed_ms,
+		raw_write_buffered_files_per_s: same.raw_write_buffered_files_per_s, raw_write_flushed_files_per_s: same.raw_write_flushed_files_per_s,
 		input_bytes: same.input_bytes, raw_4k_bytes: same.raw_4k_bytes, raw_4k_padding_bytes: same.raw_4k_padding_bytes,
 		raw_files_per_s: same.raw_files_per_s, raw_read_mib_per_s: same.raw_read_mib_per_s, raw_scan_ms: same.raw_scan_ms,
 		raw_seek_p50_ms: same.raw_seek_p50_ms, raw_seek_p95_ms: same.raw_seek_p95_ms, raw_seek_total_ms: same.raw_seek_total_ms,
 		read_speed_gain_pct: 0, allocation_saved_pct: 0, read_speed_ratio: 1, space_ratio: 1 }
 })
-const report = { format: 9, node: process.version, platform: process.platform, metric_specification: '../../quantify.md', benchmark_max_tape_bytes: maxBytes, elapsed_ms: rounded(performance.now() - started), sample: path.basename(sample), baselines, results, recovery, append }
+const report = { format: 9, node: process.version, platform: process.platform, metric_specification: '../../quantify.md', benchmark_max_tape_bytes: maxBytes, elapsed_ms: rounded(performance.now() - started), sample: path.basename(sample), sample_without_parity: path.basename(unprotectedSample), baselines, results, recovery, append, append_without_parity: appendWithoutParity }
 fs.writeFileSync(path.join(out, 'evaluation.json'), JSON.stringify(report, null, 2) + '\n')
-const headline = ['case', 'mode', 'configuration', 'files', 'im', 'raw_files_per_s', 'virtual_files_per_s', 'read_speed_gain_pct', 'raw_4k_bytes', 'tape_4k_bytes', 'allocated_bytes_saved', 'allocation_saved_pct', 'raw_seek_p95_ms', 'tape_seek_p95_ms']
+const headline = ['case', 'redundancy', 'mode', 'configuration', 'files', 'im', 'raw_files_per_s', 'virtual_files_per_s', 'read_speed_gain_pct', 'raw_4k_bytes', 'tape_4k_bytes', 'allocated_bytes_saved', 'allocation_saved_pct', 'raw_seek_p95_ms', 'tape_seek_p95_ms', 'raw_write_buffered_ms', 'raw_write_flushed_ms', 'tape_pack_ms']
 const columns = [...new Set([...headline, ...Object.keys(results[0])])]
 function writeTsv(file, fields, rows) {
 	const tsv = [fields.join('\t'), ...rows.map(row => fields.map(column => row[column] ?? 'NA').join('\t'))].join('\n') + '\n'
 	fs.writeFileSync(path.join(__dirname, file), tsv)
 }
 const tapeRows = results.map(row => ({ ...row, mode: modeLabel[row.configuration] }))
-writeTsv('evaluation.tsv', columns, [...baselines, ...tapeRows])
+const unprotectedRows = tapeRows.filter(row => row.redundancy === 'none')
+const protectedRows = tapeRows.filter(row => row.redundancy === 'reed-solomon')
+writeTsv('evaluation.tsv', columns, [...baselines, ...unprotectedRows, ...protectedRows])
 
 function summaryRow(row, baseline = false) {
 	return { workload: row.case, mode: row.mode, files: row.files, im: row.im,
@@ -370,11 +418,12 @@ function summaryRow(row, baseline = false) {
 		allocated_4k_bytes: baseline ? row.raw_4k_bytes : row.tape_4k_bytes,
 		read_gain_pct: row.read_speed_gain_pct, space_saved_pct: row.allocation_saved_pct,
 		seek_p95_ms: baseline ? row.raw_seek_p95_ms : row.tape_seek_p95_ms,
-		all_seeks_ms: baseline ? row.raw_seek_total_ms : row.tape_open_plus_all_seeks_ms }
+		all_seeks_ms: baseline ? row.raw_seek_total_ms : row.tape_open_plus_all_seeks_ms,
+		write_ms: baseline ? row.raw_write_buffered_ms : row.tape_pack_ms,
+		write_flushed_ms: baseline ? row.raw_write_flushed_ms : row.tape_pack_ms }
 }
 
 const rawSummary = baselines.map(row => summaryRow(row, true))
-const tapeSummary = tapeRows.map(row => summaryRow(row))
 
 function box(headers, rows) {
 	const values = rows.map(row => row.map(String))
@@ -384,18 +433,32 @@ function box(headers, rows) {
 	return [edge('┌', '┬', '┐'), line(headers), edge('├', '┼', '┤'), ...values.map(line), edge('└', '┴', '┘')].join('\n')
 }
 
-const headers = ['Workload', 'Mode', 'Files', 'IM', 'Files/s', '4 KiB alloc.', 'Read gain', 'Space saved', 'Seek p95 ms', 'Open + seeks ms']
+const headers = ['Workload', 'Mode', 'Files', 'IM', 'Read files/s', '4 KiB alloc.', 'Read gain', 'Space saved', 'Seek p95 ms', 'Open + seeks ms', 'Write ms', 'Flushed write ms']
 const percent = value => (value > 0 ? '+' : '') + value.toFixed(1) + '%'
 const cells = row => [row.workload, row.mode, row.files, row.im, row.files_per_s.toLocaleString('en-US'),
-	row.allocated_4k_bytes.toLocaleString('en-US'), percent(row.read_gain_pct), percent(row.space_saved_pct), row.seek_p95_ms.toFixed(3), row.all_seeks_ms.toFixed(1)]
+	row.allocated_4k_bytes.toLocaleString('en-US'), percent(row.read_gain_pct), percent(row.space_saved_pct), row.seek_p95_ms.toFixed(3), row.all_seeks_ms.toFixed(1),
+	row.write_ms.toFixed(1), row.write_flushed_ms.toFixed(1)]
 const summaryText = [
 	'RAW FILE PERFORMANCE — INDIVIDUAL FILES ON DISK (NoSQL-style baseline)',
-	'The dataset rows read the original files from dataset/. Every raw workload starts at IM+0.',
+	'Each workload contains 2,000 files. The raw rows are the IM+0 baseline.',
+	'dataset-1 / dataset-2 / dataset-3: three disjoint sets of original files up to 4 KiB from dataset/.',
+	'tiny: short text notes with a repeated sentence and a different entry number in each file.',
+	'repeated: identical copies of one 1 KiB binary file. unique: different 1 KiB pseudorandom binary files.',
+	'Writes start with input in memory. Raw Write ms is buffered. Flushed write ms flushes each raw file.',
+	'Tape write times include encoding and the final flush. The two tape write columns show the same run.',
 	box(headers, rawSummary.map(cells)), '',
-	'TAPE PERFORMANCE — SAME FILES, COMPARED WITH THE RAW ROW ABOVE',
-	'“Tape / no compression or dedupe” still uses Braille rows and parity. Each pass seeks all 2,000 paths.',
+	'TAPES WITHOUT REDUNDANCY — CHECKSUMS, NO PAYLOAD RECOVERY',
+	'Same raw files and row width. The third cell holds data instead of parity.',
+	box(headers, unprotectedRows.map(row => cells(summaryRow(row)))), '',
+	'TAPES WITH REDUNDANCY — REED–SOLOMON PAYLOAD RECOVERY',
+	'“Tape / no compression or dedupe” still has parity in this section. Each pass seeks all 2,000 paths.',
 	'Lookups start after opening the tape. The detailed TSV includes tape open time and open plus all seeks.',
-	box(headers, tapeSummary.map(cells)), ''
+	box(headers, protectedRows.map(row => cells(summaryRow(row)))), '',
+	`APPEND TEST — ONE ADD AND ONE DELETE ON THE 2,000-FILE ${exemplar.name} TAPE`,
+	box(['Mode', 'Append ms', 'Bytes appended'], [
+		['No parity', appendWithoutParity.append_ms.toFixed(1), appendWithoutParity.appended_bytes.toLocaleString('en-US')],
+		['Reed–Solomon', append.append_ms.toFixed(1), append.appended_bytes.toLocaleString('en-US')]
+	]), ''
 ].join('\n')
 fs.writeFileSync(path.join(__dirname, 'tsv_summarised.tsv'), summaryText)
 console.log(summaryText)

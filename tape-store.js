@@ -854,7 +854,7 @@ class TapeStore {
 					}
 				}
 				writeAll(outputFd, window.subarray(0, count * PARITY_SHARDS * TAPE_ROW_BYTES), null)
-				options.progress?.({ phase: 'parity', groups: first + count, total_groups: groupCount })
+				options.progress?.({ phase: redundant ? 'parity' : 'rows', groups: first + count, total_groups: groupCount })
 			}
 			fs.fsyncSync(outputFd)
 			fs.closeSync(outputFd)
@@ -1817,7 +1817,7 @@ class TapeStore {
 			}
 		}
 		const reportProgress = progress ? function (state) {
-			if (state.phase === 'parity') {
+			if (state.phase === 'parity' || state.phase === 'rows') {
 				const percent = 85 + 12 * state.groups / Math.max(state.total_groups, 1)
 				progress(Object.assign({}, state, { total_records: files.length, completion_percent: Number(percent.toFixed(2)) }))
 			} else if (state.phase === 'finalize') {
