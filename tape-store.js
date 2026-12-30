@@ -327,20 +327,26 @@ function decodeFramePath(frame, headerBytes = FRAME_HEADER_BYTES) {
 	return decodeHexPath(bytes)
 }
 
-function decodeHexPath(bytes) {
-	if (bytes.length < 34) throw new Error('compact path is truncated')
+function decodeHexPath(bytes, hash) {
+	const hashBytes = hash === undefined ? 32 : 0
+	if (bytes.length < 2 + hashBytes) throw new Error('compact path is truncated')
 	const prefixLength = bytes.readUInt16BE(0)
-	if (prefixLength + 34 > bytes.length) throw new Error('compact path prefix is invalid')
-	return bytes.toString('utf8', 2, 2 + prefixLength) + bytes.subarray(2 + prefixLength, 34 + prefixLength).toString('hex') + bytes.toString('utf8', 34 + prefixLength)
+	const start = 2 + prefixLength
+	const end = start + hashBytes
+	if (end > bytes.length) throw new Error('compact path prefix is invalid')
+	return bytes.toString('utf8', 2, start) + (hash ?? bytes.toString('hex', start, end)) + bytes.toString('utf8', end)
 }
 
-function packHexPath(value) {
+function packHexPath(value, payload) {
 	const hash = value.match(/^(.*\/)?([0-9a-f]{64})(\.[a-zA-Z0-9_-]+)?$/)
 	if (!hash) return null
 	const prefix = Buffer.from(hash[1] || '', 'utf8')
 	const length = Buffer.alloc(2)
 	length.writeUInt16BE(prefix.length)
-	return Buffer.concat([length, prefix, Buffer.from(hash[2], 'hex'), Buffer.from(hash[3] || '', 'utf8')])
+	const payloadOffset = payload?.indexOf(hash[2], 0, 'ascii') ?? -1
+	const suffix = Buffer.from(hash[3] || '', 'utf8')
+	const parts = payloadOffset < 0 ? [length, prefix, Buffer.from(hash[2], 'hex'), suffix] : [length, prefix, suffix]
+	return { bytes: Buffer.concat(parts), payloadOffset }
 }
 
 function encodeRecord(record, sequence, compressionLevel = 9, compressionMethod = 'brotli', dedupeState = null) {
@@ -354,7 +360,7 @@ function encodeRecord(record, sequence, compressionLevel = 9, compressionMethod 
 	const storedId = idIsPath ? Buffer.alloc(0) : id
 	const storedType = typeCode ? Buffer.alloc(0) : contentType
 	const hashPath = dedupeState?.compactPaths === false ? null : packHexPath(virtualPath.toString('utf8'))
-	const storedPath = hashPath || virtualPath
+	const storedPath = hashPath?.bytes ?? virtualPath
 	const packed = compressRaw(data, compressionLevel, compressionMethod, dedupeState?.dictionary)
 	const metadataLength = storedId.length + storedPath.length + storedType.length
 	let stored = packed.stored
@@ -605,7 +611,7 @@ function pagePathRun(records) {
 	return records.every((record, i) => record.path === prefix + String(first + i).padStart(width, '0') + suffix) ? { prefix, suffix, first, width } : null
 }
 
-function buildPageDirectory(records, compactPaths) {
+function buildPageDirectory(records, compactPaths, pathReferences) {
 	const directory = []
 	const number = value => directory.push(varUInt(value))
 	const literal = value => {
@@ -632,14 +638,16 @@ function buildPageDirectory(records, compactPaths) {
 	}
 	let sequence = first.sequence
 	let previous = Buffer.alloc(0)
+	let references = 0
 	for (const record of records) {
-		const compactPath = !run && compactPaths && packHexPath(record.path)
+		const compactPath = !run && compactPaths && packHexPath(record.path, pathReferences ? record.data : undefined)
+		const reference = compactPath?.payloadOffset >= 0
 		const hasId = record.id !== record.path
 		const otherType = record.contentType !== first.contentType
 		const override = record.sequence !== sequence
-		number((hasId ? 1 : 0) | (otherType ? 2 : 0) | (override ? 4 : 0) | (compactPath ? 8 : 0))
+		number((hasId ? 1 : 0) | (otherType ? 2 : 0) | (override ? 4 : 0) | (compactPath ? 8 : 0) | (reference ? 16 : 0))
 		if (!run) {
-			const path = compactPath || Buffer.from(record.path)
+			const path = compactPath?.bytes ?? Buffer.from(record.path)
 			let prefix = 0
 			while (prefix < path.length && prefix < previous.length && path[prefix] === previous[prefix]) prefix++
 			number(prefix)
@@ -650,9 +658,13 @@ function buildPageDirectory(records, compactPaths) {
 		if (otherType) media(record.contentType)
 		if (override) number(record.sequence)
 		number(record.data.length)
+		if (reference) {
+			number(compactPath.payloadOffset)
+			references++
+		}
 		sequence = record.sequence + 1
 	}
-	return Buffer.concat(directory)
+	return { directory: Buffer.concat(directory), references }
 }
 
 function openPageDirectory(raw) {
@@ -674,21 +686,28 @@ function openPageDirectory(raw) {
 	let previous = Buffer.alloc(0)
 	for (let i = 0; i < count; i++) {
 		const flags = reader.number()
-		if (flags > 15 || (run && flags & 8)) throw new Error('invalid page record flags')
+		if (flags > 31 || (run && flags & 8) || (flags & 16 && !(flags & 8))) throw new Error('invalid page record flags')
+		const reference = Boolean(flags & 16)
 		let path
 		if (run) path = run.prefix + String(run.first + i).padStart(run.width, '0') + run.suffix
 		else {
 			const prefix = reader.number()
 			if (prefix > previous.length) throw new Error('invalid page path prefix')
 			previous = Buffer.concat([previous.subarray(0, prefix), reader.bytes(reader.number())])
-			path = flags & 8 ? decodeHexPath(previous) : previous.toString('utf8')
+			if (!reference) path = flags & 8 ? decodeHexPath(previous) : previous.toString('utf8')
 		}
 		const id = flags & 1 ? reader.string() : path
 		const contentType = flags & 2 ? media() : defaultType
 		if (flags & 4) sequence = reader.number()
 		const rawLength = reader.number()
 		if (rawLength < 1 || rawLength > 4096 || !Number.isSafeInteger(sequence)) throw new Error('invalid page record length or sequence')
-		records.push({ path, id, contentType, sequence: sequence++, rawLength, kind: 'record' })
+		const record = { path, id, contentType, sequence: sequence++, rawLength, kind: 'record' }
+		if (reference) {
+			const at = reader.number()
+			if (at + 64 > rawLength) throw new Error('page path reference exceeds its record')
+			record.pathReference = { bytes: previous, at }
+		}
+		records.push(record)
 	}
 	let offset = reader.offset()
 	const directoryBytes = offset
@@ -697,6 +716,13 @@ function openPageDirectory(raw) {
 		if (offset + record.rawLength > raw.length) throw new Error('page record extends beyond its payload')
 		record.offset = offset
 		record.view = raw.subarray(offset, offset + record.rawLength)
+		if (record.pathReference) {
+			const { bytes, at } = record.pathReference
+			const hash = record.view.toString('latin1', at, at + 64)
+			if (!/^[0-9a-f]{64}$/.test(hash)) throw new Error('page path reference is invalid')
+			record.path = decodeHexPath(bytes, hash)
+			record.id ??= record.path
+		}
 		byOffset.set(offset, record)
 		offset += record.rawLength
 	}
@@ -1097,7 +1123,7 @@ class TapeStore {
 		return { absolute, sourceSpool, sourceFd, options, entries: [], frameOffset: 0, sequence: 0, rawBytes: 0, recordCount: 0, previousPath: null,
 			dedupe, frameMetadataBytes: 0, standaloneMetadataBytes: 0, dictionaryBytes: 0, staging: pagePacking ? null : [],
 			pagePacking, directoryPages, pageRecordLimit, page: [], pageBytes: 0, pagesWritten: 0, pageRawBytes: 0, pagePackedBytes: 0,
-			directoryPagesWritten: 0, jsonColumnPages: 0,
+			directoryPagesWritten: 0, jsonColumnPages: 0, pagePathReferences: 0,
 			dedupeBlocksSeen: 0, deduplicatedBlocks: 0, deduplicatedBytes: 0 }
 	}
 
@@ -1203,7 +1229,7 @@ class TapeStore {
 			}
 			if (unique < records.length * 0.75) return false
 		}
-		const directory = buildPageDirectory(records, context.options.compactPaths !== false)
+		const { directory, references } = buildPageDirectory(records, context.options.compactPaths !== false, context.options.pagePathReferences !== false)
 		const rawLength = directory.length + records.reduce((sum, { data }) => sum + data.length, 0)
 		if (rawLength > MAX_PAGE_BYTES) return false
 		const raw = Buffer.concat([directory, ...records.map(record => record.data)], rawLength)
@@ -1245,6 +1271,7 @@ class TapeStore {
 		context.pagesWritten++
 		context.directoryPagesWritten++
 		context.jsonColumnPages += Number(flags === PAGE_JSON_COLUMNS)
+		context.pagePathReferences += references
 		context.pageRawBytes += rawLength
 		context.pagePackedBytes += frameLength
 		return true
@@ -1413,6 +1440,7 @@ class TapeStore {
 				row_encoding: layout.encoding, row_bytes: rowBytes,
 				index_layout: indexMarker === 'IDXI' ? 'implicit' : 'classic',
 				pages: context.pagesWritten, directory_pages: context.directoryPagesWritten, json_column_pages: context.jsonColumnPages,
+				page_path_references: context.pagePathReferences,
 				page_raw_bytes: context.pageRawBytes, page_packed_bytes: context.pagePackedBytes,
 				redundancy: redundant ? 'reed-solomon' : 'none', parity_bytes: redundant ? groupCount * PARITY_SHARDS * TAPE_SYMBOL_BYTES : 0, format_version: TAPE_FORMAT_VERSION,
 				dedupe_blocks_seen: context.dedupeBlocksSeen, deduplicated_blocks: context.deduplicatedBlocks,
