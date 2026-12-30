@@ -2268,8 +2268,8 @@ class TapeStore {
 		const current = fs.statSync(this.filePath)
 		const opened = fs.fstatSync(this.fd)
 		const changed = () => new Error('tape changed since it was opened')
-		if (current.dev !== opened.dev || current.ino !== opened.ino) throw changed()
-		if (current.size === (this.openSize ?? 0) && (this.openMtime === undefined || current.mtimeMs === this.openMtime)) return
+		if (current.dev === opened.dev && current.ino === opened.ino && current.size === (this.openSize ?? 0) &&
+			(this.openMtime === undefined || current.mtimeMs === this.openMtime)) return
 		if (!allowRecovery) throw changed()
 		// Compaction can use fresh physical row positions when the logical tape is identical.
 		const previous = this.segments || [this]
