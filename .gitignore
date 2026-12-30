@@ -3,3 +3,12 @@
 /bench_old/
 /prompt.md
 *.tmp
+recovery.js
+tape-db-cli.js
+tape-db.js
+tape-gui.ps1
+tape-postgrest.js
+tape-web.js
+tapey.tape.previous-1798643255912
+zip.js
+imageprompt.md

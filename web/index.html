@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TapeStore Workspace</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/">Tape<span>Store</span></a>
+    <div class="tape-name" id="tape-name">Opening tape…</div>
+    <div class="session-tools"><span id="staged">—</span><button id="discard" type="button" disabled>Discard</button><button id="flush" class="primary" type="button" disabled>Flush writes</button></div>
+  </header>
+  <div class="workspace">
+    <aside class="sidebar">
+      <nav aria-label="Workspace"><button type="button" data-view="documents" aria-current="page">Documents</button><button type="button" data-view="files">Archive files</button><button type="button" data-view="maintenance">Tape maintenance</button></nav>
+      <div class="collection-area"><label for="collection">Collection</label><div class="inline"><input id="collection" value="notes" placeholder="notes" autocomplete="off"><button id="use-collection" type="button">Open</button></div><div id="collections" class="collection-list"></div></div>
+    </aside>
+    <main>
+      <div id="notice" role="status" aria-live="polite" class="notice" hidden></div>
+      <section id="documents" class="view" aria-labelledby="documents-title">
+        <div class="view-head"><div><p class="eyebrow">Document store</p><h1 id="documents-title">notes</h1></div><div class="inline"><label class="file-button">Import NDJSON<input type="file" id="import" accept=".jsonl,.ndjson,application/x-ndjson"></label><button id="export" type="button">Export NDJSON</button></div></div>
+        <div class="columns">
+          <article class="panel">
+            <h2>Find documents</h2>
+            <label for="where">Filter JSON</label><textarea id="where" rows="3" spellcheck="false" placeholder='{"status":"active"}'></textarea>
+            <div class="inline filter-row"><label>ID prefix<input id="id-prefix" placeholder="Optional"></label><label>Rows<input id="limit" type="number" min="1" max="1000" value="50"></label></div>
+            <div class="inline filter-row"><label>Sort field<input id="sort-field" placeholder="ID order"></label><label class="check"><input id="sort-desc" type="checkbox"> Descending</label><button class="primary" id="find" type="button">Find</button></div>
+            <div id="results" class="results" aria-label="Matching documents"></div>
+            <button id="next" type="button" disabled>Next page</button>
+          </article>
+          <article class="panel">
+            <h2>Document editor</h2>
+            <div class="inline"><label>Document ID<input id="doc-id" autocomplete="off" placeholder="Choose an ID or use Push"></label><button id="lookup" type="button">Look up</button></div>
+            <label for="editor">JSON object</label><textarea id="editor" rows="14" spellcheck="false">{
+  "title": "A new record"
+}</textarea>
+            <div class="inline wrap"><button id="put" class="primary" type="button">Stage put</button><button id="push" type="button">Push new ID</button><button id="patch" type="button">Stage patch</button><button id="remove" class="danger" type="button">Stage delete</button></div>
+          </article>
+        </div>
+        <details class="panel"><summary>Aggregate and index</summary><div class="inline wrap analysis-row"><label>Group by<input id="group-by" placeholder="status"></label><label>Number field<input id="agg-field" placeholder="amount"></label><button id="aggregate" type="button">Aggregate</button><label>Equality index field<input id="index-field" placeholder="customer.id"></label><button id="index" type="button">Build session index</button></div><pre id="agg-result" aria-live="polite"></pre></details>
+      </section>
+      <section id="files" class="view" aria-labelledby="files-title" hidden>
+        <div class="view-head"><div><p class="eyebrow">Archive</p><h1 id="files-title">Files and directories</h1></div></div>
+        <article class="panel"><div class="inline wrap"><label>Virtual directory<input id="directory" placeholder="Tape root"></label><button id="browse" type="button">Browse</button><button id="parent" type="button">Parent</button><button id="next-files" type="button" disabled>Next page</button></div>
+          <div class="inline wrap upload"><label class="file-button">Stage files<input id="upload" type="file" multiple></label><label class="file-button">Stage folder contents<input id="upload-folder" type="file" webkitdirectory multiple></label></div>
+          <div id="file-results" class="results"></div>
+        </article>
+      </section>
+      <section id="maintenance" class="view" aria-labelledby="maintenance-title" hidden>
+        <div class="view-head"><div><p class="eyebrow">Archive integrity</p><h1 id="maintenance-title">Tape maintenance</h1></div><div class="inline"><button id="verify" type="button">Verify tape</button><button id="compact" type="button">Compact tape</button></div></div>
+        <div id="metrics" class="metrics"></div>
+        <article class="panel"><h2>Braille preview</h2><pre id="braille" class="braille"></pre></article>
+        <article class="panel"><h2>Operation result</h2><pre id="maintenance-result" aria-live="polite"></pre></article>
+      </section>
+    </main>
+  </div>
+</body>
+</html>
