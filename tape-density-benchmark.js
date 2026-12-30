@@ -67,7 +67,11 @@ function realRecords() {
 
 const modes = [
 	{ name: 'previous-utf8', options: { compactPageRecords: false, binaryHexPages: false, implicitIndex: false } },
+	{ name: 'compact-utf8-control', options: { pageDirectory: false } },
+	{ name: 'directory-utf8-no-path-refs', options: { pagePathReferences: false } },
+	{ name: 'directory-utf8-no-columns', options: { jsonColumnPages: false } },
 	{ name: 'compact-utf8', options: {} },
+	{ name: 'directory-utf8-48', options: { pageRecords: 48 } },
 	{ name: 'compact-utf16le', options: { rowEncoding: 'utf16le' } }
 ]
 
@@ -79,6 +83,13 @@ function bench(workload, records, { name, options }, redundancy) {
 	const open = timed(() => TapeStore.open(target, { readOnly: true }))
 	const store = open.result
 	try {
+		const readRandom = () => {
+			for (let i = 0; i < count; i++) {
+				const expected = records[i * 9973 % count]
+				assert(store.get(expected.path).data.equals(expected.value))
+			}
+		}
+		const firstSeek = timed(readRandom)
 		const scan = timed(() => {
 			let i = 0
 			for (const { path, data } of store.scan()) {
@@ -87,20 +98,19 @@ function bench(workload, records, { name, options }, redundancy) {
 			}
 			assert.equal(i, count)
 		})
-		const seek = timed(() => {
-			for (let i = 0; i < count; i++) {
-				const expected = records[i * 9973 % count]
-				assert(store.get(expected.path).data.equals(expected.value))
-			}
-		})
+		const seek = timed(readRandom)
 		const verify = timed(() => store.verify())
-		assert(verify.result.repairable)
+		assert(verify.result.repairable, verify.result.error)
 		const stats = pack.result
 		return { workload, mode: name, protection: suffix, raw_bytes: stats.raw_bytes,
 			tape_bytes: stats.tape_bytes, row_bytes: stats.row_bytes, record_metadata_bytes: stats.frame_metadata_bytes,
+			directory_pages: stats.directory_pages, json_column_pages: stats.json_column_pages,
+			page_path_references: stats.page_path_references,
 			page_packed_bytes: stats.page_packed_bytes, index_bytes: stats.packed_index_bytes, index_layout: stats.index_layout,
 			pack_ms: Math.round(pack.milliseconds), scan_ms: Math.round(scan.milliseconds),
-			open_ms: Math.round(open.milliseconds), seek_ms: Math.round(seek.milliseconds), verify_ms: Math.round(verify.milliseconds)
+			open_ms: Math.round(open.milliseconds), first_seek_ms: Math.round(firstSeek.milliseconds),
+			open_first_seek_ms: Math.round(open.milliseconds + firstSeek.milliseconds),
+			seek_ms: Math.round(seek.milliseconds), verify_ms: Math.round(verify.milliseconds)
 		}
 	} finally { store.close(false) }
 }
