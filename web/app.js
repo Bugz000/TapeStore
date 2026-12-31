@@ -118,7 +118,7 @@ async function refresh() {
 		const source = info.libraryPath.startsWith('../') ? info.name : info.libraryPath
 		$('upgrade-path').value = source.replace(/\.(tape|bin)$/i, '') + '-recovered.bin'
 	}
-	$('upgrade-help').textContent = 'Write a verified binary tape and open it here. The source stays available. Recovery reports any files it cannot restore.'
+	$('upgrade-help').textContent = 'Compact upgrades the open tape. Use this form to write a separate verified binary copy and open it here.'
 	if (switched || !tapeMap.results && !tapeMap.request) void showTapeMap()
 	const collections = await request('collections')
 	$('collections').replaceChildren(...collections.map(name => {
@@ -1019,7 +1019,10 @@ async function showMaintenanceSettings(updateFields = true) {
 	$('maintenance-status').textContent = info.pending ? 'Settings queued. A whole-tape compaction applies them.' : 'No queued changes.'
 	$('maintenance-applied').textContent = info.applied ? JSON.stringify(info.applied, null, 2) : 'No settings have been applied by maintenance yet.'
 	const { plan } = info
-	$('maintenance-plan').textContent = plan.eligible_segments + ' eligible segments (' + fileSize(plan.region_bytes) + '). ' +
+	const upgrade = plan.format_upgrade
+	$('maintenance-plan').textContent = upgrade
+		? 'Compact will upgrade this tape to binary at the same path and keep a backup. The verified candidate needs about ' + fileSize(upgrade.estimated_candidate_bytes) + ' of free space.'
+		: plan.eligible_segments + ' eligible segments (' + fileSize(plan.region_bytes) + '). ' +
 		plan.prefix_segments + ' earlier segments outside this pass. Maximum journal growth ' + fileSize(plan.maximum_tape_growth) + '.'
 }
 async function showPreview() {
@@ -1080,9 +1083,12 @@ function repairOutcome(result) {
 	return result.repaired_rows ? 'Restored ' + result.repaired_rows.toLocaleString() + ' rows. The tape verifies.' : 'The tape verifies without repairs.'
 }
 on('repair', () => maintain('repair', 'Repairing tape…', repairOutcome))
-on('compact', () => maintain('compact', 'Auditing and compacting tape…', result =>
-	repairOutcome(result) + (result.reclaimed_bytes ? ' Reclaimed ' + fileSize(result.reclaimed_bytes) + '.' : ' No space reclaimed.'),
-{ workspaceBytes: workspaceBytes() }))
+on('compact', () => maintain('compact', 'Auditing and compacting tape…', result => {
+	const upgrade = result.format_upgrade ? 'Upgraded to binary and kept a backup. ' : ''
+	const outcome = result.format_upgrade && !result.omitted_records && !result.repaired_rows ? 'All files verify.' : repairOutcome(result)
+	const savings = result.reclaimed_bytes ? ' Reclaimed ' + fileSize(result.reclaimed_bytes) + '.' : ''
+	return upgrade + outcome + savings + (result.deferred ? ' Packing deferred. ' + result.deferred + '.' : '')
+}, { workspaceBytes: workspaceBytes() }))
 on('upgrade-binary', () => maintain('recover', 'Recovering a binary copy…', result =>
 	'Opened ' + result.opened + '. Verified ' + result.records.toLocaleString() + ' records.' +
 	(result.omitted_records ? ' ' + result.omitted_records + ' unreadable records omitted. See Technical details for their paths.' : ''),

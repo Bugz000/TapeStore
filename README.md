@@ -19,7 +19,9 @@ Press Ctrl+C in the server terminal to close the Web UI. A maintenance operation
 - **Tables** lets you find, save, merge, and delete JSON records or transfer them as NDJSON. Use **Batch edits** to review a set of changes before committing.
 - **Files** lets you upload folders, browse or search their contents, preview files, download, move, and delete them. Open a supported SQLite file to work with its tables and rows.
 - **Tape map** stays open beside every workspace view. Hover over a file or folder to isolate its stored rows. Opening a folder clears the selection. **Whole tape** returns to the first physical row. Scroll through the full tape while the viewer loads the nearby rows. Hover over a glyph or hex byte to see its owners. Choose **File bytes** to see the exact contents of one file in a shared compressed page.
-- **Maintenance** verifies, repairs, and compacts a tape. **Compact** runs recovery automatically. **Repair** and **Compact** rebuild missing rows, preserve verified files, and report any losses. **Update to binary** opens a verified binary copy while keeping the original tape available.
+- **Maintenance** verifies, repairs, and compacts a tape. **Compact** repairs damage and upgrades older tapes automatically. Legacy Braille tapes become binary at the same path, with a backup kept beside the tape. **Update to binary** is available when you want a separate copy.
+
+Tapes created with the deployed V9 release will remain readable in future TapeStore releases. Open them as usual and run **Compact tape** when a storage upgrade is available.
 
 ### How it performed on 2,000 real files
 
@@ -179,8 +181,8 @@ The server listens on loopback for one local user. Write requests under `/api/` 
 | `POST /api/flush`, `/api/discard`, `/api/verify`, `/api/repair` | No body. Verification reads committed data. |
 | `POST /api/maintenance/live` | Streams NDJSON progress and a final result for `{ "operation": "verify" }`, `"repair"`, `"compact"`, or `"recover"`. Compaction accepts `workspaceBytes`. Recovery takes a new `destination` path within the library and opens the verified copy. |
 | `GET /api/staged`, `POST /api/unstage` | Review staged work or remove one staged key. |
-| `GET /api/maintenance` | Applied settings, desired settings and a suffix plan. Optional query parameter `workspace` is in bytes. |
-| `POST /api/maintenance-settings`, `/api/compact` | Queue a settings object or cancel with JSON `null`. Compact takes optional `{ "workspaceBytes": 67108864 }`. |
+| `GET /api/maintenance` | Applied settings, desired settings, and a suffix plan. `plan.format_upgrade` describes a pending upgrade and estimates candidate bytes. Optional query parameter `workspace` is in bytes. |
+| `POST /api/maintenance-settings`, `/api/compact` | Queue a settings object or cancel with JSON `null`. Compact takes optional `{ "workspaceBytes": 67108864 }`. If it upgrades the tape, both compaction endpoints return `format_upgrade` and the `previous` backup path. |
 | `GET /api/export`, `POST /api/import` | Query `collection`. Export streams NDJSON. Import takes a raw NDJSON body of up to 32 MiB. |
 | `GET /api/files`, `GET /api/file`, `POST /api/file`, `POST /api/remove-file` | Browse with `directory` and optional `after`. For file operations use `path`. `POST /api/file` stages raw bytes within the shared 64 MiB draft budget. |
 | `GET /api/search-files`, `/api/file-preview`, `/api/file-inline` | Search files or inspect a file at `path`. Inline playback is available for recognized passive media formats. |
@@ -276,12 +278,20 @@ New writes default to Brotli quality 6 for pages and standalone records. Set `co
 
 The default workspace is 64 MiB, with an 8 MiB source suffix limit. The Web UI shows the eligible region and the journal growth bound. After verifying the candidate, TapeStore writes a Reed–Solomon-protected redo region and seal inside the tape. Once the seal is durable it writes and verifies the destination, then truncates the journal and obsolete suffix. A writable open resumes a sealed transaction after interruption. Keep a single writer and reopen independent readers after compaction.
 
-Repairing a deleted row can shift the entire remaining archive. Repair and Compact automatically handle that case by writing a candidate in the same encoding, verifying it, backing up the old tape, and replacing the active path. If damage exceeds parity, the candidate contains the independently verified files and the operation reports any losses. This structural repair needs temporary disk space for the candidate. Ordinary compaction continues to use the bounded in-place suffix transaction.
+Repairing a deleted row can shift the entire remaining archive. Repair and Compact automatically handle that case by writing and verifying a replacement, keeping the old tape as a backup, and replacing the active path. If damage exceeds parity, the candidate contains the independently verified files and the operation reports any losses. Structural repair needs temporary disk space for the candidate. Ordinary compaction continues to use the bounded in-place suffix transaction.
 
 The live view receives events from a maintenance worker while the production engine writes and verifies the tape. It shows actual parity inputs, reconstructed cells, and compaction writes as they happen. The result reports which files were restored or lost.
 
 Queued settings are tape records. The Web UI controls codec, level, page record limit, structural encodings, deduplication and parity. The Balanced preset uses Brotli quality 6. Previously saved maintenance settings remain authoritative until a new setting is queued. A partial suffix pass keeps whole-tape settings pending. A pass that would expand the selected region or exceed the workspace reports deferral. `node --test tape-maintenance.test.js` exercises actual process exits, journal corruption, tail reclamation, settings and legacy migration.
 
-This implementation can reclaim a bounded suffix. Interior free-space reuse, store-wide deduplication across retained regions and bounded-memory indexing for tens of terabytes still require a region catalog. Standalone index salvage remains a separate backup-producing rewrite. Ordinary maintenance preserves the tape’s physical encoding.
+This implementation can reclaim a bounded suffix. Interior free-space reuse, store-wide deduplication across retained regions and bounded-memory indexing for tens of terabytes still require a region catalog. Standalone index salvage remains a separate backup-producing rewrite.
+
+#### Format compatibility
+
+Commit [`354ac03`](https://github.com/Bugz000/TapeStore/commit/354ac03) establishes the deployed V9 compatibility baseline. Keep the reader and recovery support for every released format from this baseline forward. For a future incompatible storage change, add a versioned reader and a compaction upgrade for supported older tapes. Appends use a compatible encoding until upgrade. Preserve live bytes, virtual paths, record IDs and content types, empty directories, and the effects of deletions. Preserve protection and queued settings through conversion.
+
+The compatibility tests generate their archives under `bench/` with the deployed writer from Git history. Run them from a Git checkout that includes that history. Keep the writer pinned as new formats are released. Tape archives and their maintenance copies are ignored by Git.
+
+V9 binary tapes already use the current protocol and carrier. For UTF-8 and UTF-16LE V9 Braille tapes, Compact first writes a binary candidate, verifies its records and indexes, and publishes it at the original path by atomic replacement. The original is retained as a `.before-upgrade-*.bak` hard link. This step needs free space for the candidate and filesystem support for hard links and atomic replacement. After conversion, the ordinary workspace budget governs suffix packing. A carrier upgrade can succeed even when suffix packing has to defer.
 
 Opening a single aligned segment up to 8 MiB can read it in one pass and prepare up to 192 indexed text pages, with an 8 MiB decoded-page budget. This trades some open time for faster subsequent random lookups. Larger tapes and multi-segment tapes load pages on demand and retain up to eight decoded pages per active segment. Set `prefetchPages: false` on `TapeStore.open()` to open without read-ahead or page preparation. Full verification reads the tape and checks parity independently of the lookup cache.

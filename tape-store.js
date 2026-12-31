@@ -2786,21 +2786,23 @@ class TapeStore {
 		return this._withWriteLock(() => this._repairAndRestore(options), true)
 	}
 
-	_repairAndRestore(options) {
+	_repairAndRestore(options, formatUpgrade = null) {
 		const audit = this.verify(options)
-		const repair = audit.damaged_cells ? this._repairSlots(audit, options) :
+		const repair = audit.damaged_cells && !formatUpgrade ? this._repairSlots(audit, options) :
 			{ ...repairStatus(audit), repaired_rows: 0, repaired_cells: 0, reconstructed_rows: 0, reconstructed_cells: 0 }
-		if (!repair.recovery_required && !(this.segments || [this]).some(part => part.rebuiltRecoveryIndex)) return repair
+		if (!formatUpgrade && !repair.recovery_required && !(this.segments || [this]).some(part => part.rebuiltRecoveryIndex)) return repair
 
-		// Inserting a missing row shifts every subsequent physical row. Stage a verified
-		// replacement before changing the live path, and keep the old inode as a backup.
+		// A row-width change or insertion shifts the rest of the tape. Install a
+		// verified candidate atomically and retain the prior file through a hard link.
 		const stage = this.filePath + '.restore-' + crypto.randomUUID() + '.tmp'
 		try {
+			if (formatUpgrade) options.progress?.({ phase: 'format-upgrade', ...formatUpgrade })
 			const remaining = repair.repaired_rows ? { ...audit, repairable: repair.verified, missing_rows: repair.missing_rows,
 				damaged_rows: repair.remaining_damaged_rows, affected_rows: repair.missing_rows + repair.remaining_damaged_rows } : audit
-			const result = this._buildRecovery(stage, this.rowLayout, remaining, options)
+			const result = this._buildRecovery(stage, formatUpgrade ? ROW_LAYOUTS.binary : this.rowLayout, remaining, options)
+			if (formatUpgrade) options.progress?.({ phase: 'format-upgrade-ready', tape_bytes: result.tape_bytes })
 			this._checkWriteSnapshot()
-			const previous = this.filePath + '.before-recovery-' + crypto.randomUUID() + '.bak'
+			const previous = this.filePath + (formatUpgrade ? '.before-upgrade-' : '.before-recovery-') + crypto.randomUUID() + '.bak'
 			fs.linkSync(this.filePath, previous)
 			this.close(false)
 			let installed = false
@@ -2811,8 +2813,10 @@ class TapeStore {
 				if (!installed) fs.rmSync(previous, { force: true })
 				this._reload()
 			}
-			options.progress?.({ phase: 'recovery-installed', records: result.records, omitted_records: result.omitted_records })
+			options.progress?.({ phase: formatUpgrade ? 'format-upgrade-installed' : 'recovery-installed',
+				records: result.records, omitted_records: result.omitted_records })
 			return { ...repair, ...result, previous, layout_restored: true,
+				...(formatUpgrade && { format_upgrade: { ...formatUpgrade, candidate_bytes: result.tape_bytes } }),
 				repaired_rows: result.exact_rows ? audit.affected_rows : repair.repaired_rows,
 				missing_rows: 0, remaining_damaged_rows: 0, remaining_damaged_cells: 0,
 				unreadable_records: 0, unrecoverable_groups: 0, first_affected_row: undefined, recovery_required: false }
@@ -2869,7 +2873,7 @@ class TapeStore {
 			const verified = check.verify()
 			const newParts = check.segments || [check]
 			const liveRecords = check.indexEntries.filter(entry => entry.kind === 'record').length
-			if (!verified.repairable || verified.affected_rows || verified.geometry_issues || liveRecords !== records ||
+			if (check.rowLayout !== layout || !verified.repairable || verified.affected_rows || verified.geometry_issues || liveRecords !== records ||
 				exact && (oldParts.length !== newParts.length || newParts.some((part, i) => part.indexDigest !== oldParts[i].indexDigest))) {
 				throw new Error('recovery output failed verification')
 			}
@@ -3217,7 +3221,7 @@ class TapeStore {
 		return this._withWriteLock(() => {
 			if (!this.info && !this.segments) return { changed: false, tape_bytes: 0 }
 			const before = this.openSize
-			const repair = this._repairAndRestore(options)
+			const repair = this._repairAndRestore(options, this._formatUpgrade())
 			if (repair.layout_restored && !repair.exact_rows)
 				return { ...repair, changed: true, before_bytes: before, reclaimed_bytes: Math.max(0, before - this.openSize) }
 			const compacted = this._compactSuffix(options, repair)
@@ -3260,7 +3264,14 @@ class TapeStore {
 		const first = parts.findIndex(part => this.openSize - part.start <= regionLimit)
 		return { workspace_bytes: workspace, region_limit: regionLimit, prefix_segments: first < 0 ? parts.length : first,
 			eligible_segments: first < 0 ? 0 : parts.length - first, region_bytes: first < 0 ? 0 : this.openSize - parts[first].start,
-			maximum_tape_growth: Math.floor(workspace / 2) }
+			maximum_tape_growth: Math.floor(workspace / 2), format_upgrade: this._formatUpgrade() }
+	}
+
+	_formatUpgrade() {
+		if (this.rowLayout === ROW_LAYOUTS.binary) return null
+		return { from_version: this.formatVersion, to_version: TAPE_FORMAT_VERSION,
+			from_encoding: this.rowLayout.encoding, to_encoding: ROW_LAYOUTS.binary.encoding,
+			estimated_candidate_bytes: (this.segments || [this]).reduce((total, part) => total + part.rows.length, 0) * ROW_LAYOUTS.binary.bytes }
 	}
 
 	_compactSuffix(options, repair) {
