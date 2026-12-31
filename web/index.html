@@ -11,49 +11,141 @@
   <header class="topbar">
     <a class="brand" href="/">Tape<span>Store</span></a>
     <div class="tape-name" id="tape-name">Opening tape…</div>
-    <div class="session-tools"><span id="staged">—</span><button id="discard" type="button" disabled>Discard</button><button id="flush" class="primary" type="button" disabled>Flush writes</button></div>
+    <div class="session-tools">
+      <span id="staged" aria-live="polite"></span>
+      <button id="review" type="button" hidden>Review changes</button>
+      <button id="flush" class="primary" type="button" hidden>Commit changes</button>
+      <button id="eject" type="button" disabled>Eject</button>
+    </div>
   </header>
   <div class="workspace">
     <aside class="sidebar">
-      <nav aria-label="Workspace"><button type="button" data-view="documents" aria-current="page">Documents</button><button type="button" data-view="files">Archive files</button><button type="button" data-view="maintenance">Tape maintenance</button></nav>
-      <div class="collection-area"><label for="collection">Collection</label><div class="inline"><input id="collection" value="notes" placeholder="notes" autocomplete="off"><button id="use-collection" type="button">Open</button></div><div id="collections" class="collection-list"></div></div>
+      <nav aria-label="Workspace">
+        <button type="button" data-view="library">Open tape</button>
+        <button type="button" data-view="documents" data-tape aria-current="page">Tables</button>
+        <button type="button" data-view="files" data-tape>Files</button>
+        <button type="button" data-view="maintenance" data-tape>Maintenance</button>
+        <a href="/docs">Documentation</a>
+      </nav>
+      <div class="collection-area" id="collection-area">
+        <label for="collection">Table name</label>
+        <form id="collection-form" class="inline">
+          <input id="collection" value="notes" autocomplete="off">
+          <button type="submit">Open</button>
+        </form>
+        <div id="collections" class="collection-list"></div>
+      </div>
     </aside>
     <main>
       <div id="notice" role="status" aria-live="polite" class="notice" hidden></div>
+      <section id="library" class="view" aria-labelledby="library-title" hidden>
+        <div class="view-head"><h1 id="library-title">Open a tape</h1></div>
+        <article class="panel">
+          <p id="library-root" class="empty"></p>
+          <div id="library-path" class="breadcrumbs" aria-label="Tape library path"></div>
+          <div id="library-results" class="results"></div>
+          <button type="button" id="library-more" hidden>More tapes</button>
+        </article>
+        <form id="create-tape" class="panel">
+          <h2>Create tape</h2>
+          <div class="inline wrap"><label>Filename<input id="new-tape-name" placeholder="records.tape" required></label><button type="submit" class="primary">Create</button></div>
+        </form>
+      </section>
       <section id="documents" class="view" aria-labelledby="documents-title">
-        <div class="view-head"><div><p class="eyebrow">Document store</p><h1 id="documents-title">notes</h1></div><div class="inline"><label class="file-button">Import NDJSON<input type="file" id="import" accept=".jsonl,.ndjson,application/x-ndjson"></label><button id="export" type="button">Export NDJSON</button></div></div>
+        <div class="view-head">
+          <h1 id="documents-title">notes</h1>
+          <div class="inline wrap">
+            <label class="file-button">Import NDJSON<input type="file" id="import" accept=".jsonl,.ndjson,application/x-ndjson"></label>
+            <button id="export" type="button">Export NDJSON</button>
+          </div>
+        </div>
         <div class="columns">
           <article class="panel">
-            <h2>Find documents</h2>
-            <label for="where">Filter JSON</label><textarea id="where" rows="3" spellcheck="false" placeholder='{"status":"active"}'></textarea>
-            <div class="inline filter-row"><label>ID prefix<input id="id-prefix" placeholder="Optional"></label><label>Rows<input id="limit" type="number" min="1" max="1000" value="50"></label></div>
-            <div class="inline filter-row"><label>Sort field<input id="sort-field" placeholder="ID order"></label><label class="check"><input id="sort-desc" type="checkbox"> Descending</label><button class="primary" id="find" type="button">Find</button></div>
-            <div id="results" class="results" aria-label="Matching documents"></div>
-            <button id="next" type="button" disabled>Next page</button>
+            <form id="find-form">
+              <div class="inline filter-row"><label>ID starts with<input id="id-prefix" autocomplete="off"></label><label>Rows<input id="limit" type="number" min="1" max="1000" value="50"></label><button id="find" type="submit">Find</button></div>
+              <details>
+                <summary>Filters and sort</summary>
+                <label for="where">Filter JSON</label><textarea id="where" rows="3" spellcheck="false" placeholder='{"status":"active"}'></textarea>
+                <div class="inline"><label>Sort field<input id="sort-field" placeholder="ID order"></label><label class="check"><input id="sort-desc" type="checkbox"> Descending</label></div>
+              </details>
+            </form>
+            <p id="result-count" class="empty" aria-live="polite"></p>
+            <div id="results" class="table-scroll"></div>
+            <div class="inline"><button id="previous" type="button" disabled>Previous page</button><button id="next" type="button" disabled>Next page</button></div>
           </article>
           <article class="panel">
-            <h2>Document editor</h2>
-            <div class="inline"><label>Document ID<input id="doc-id" autocomplete="off" placeholder="Choose an ID or use Push"></label><button id="lookup" type="button">Look up</button></div>
-            <label for="editor">JSON object</label><textarea id="editor" rows="14" spellcheck="false">{
-  "title": "A new record"
-}</textarea>
-            <div class="inline wrap"><button id="put" class="primary" type="button">Stage put</button><button id="push" type="button">Push new ID</button><button id="patch" type="button">Stage patch</button><button id="remove" class="danger" type="button">Stage delete</button></div>
+            <div class="inline between"><h2>Record editor</h2><button id="new-record" type="button">New record</button></div>
+            <form id="editor-form">
+              <div class="inline"><label>Record ID<input id="doc-id" autocomplete="off" placeholder="Leave blank for a new ID"></label><button id="lookup" type="button">Look up</button></div>
+              <label for="editor">JSON object</label><textarea id="editor" rows="14" spellcheck="false">{}</textarea>
+              <div class="inline wrap"><button id="save" class="primary" type="submit">Save record</button><button id="merge" type="button">Merge fields</button><button id="remove" class="danger" type="button">Delete record</button></div>
+            </form>
+            <details class="advanced-actions"><summary>Batch edits</summary><div class="inline wrap"><button id="put" type="button">Stage record</button><button id="push" type="button">Stage new record</button><button id="patch" type="button">Stage merge</button><button id="stage-delete" type="button">Stage deletion</button></div></details>
           </article>
         </div>
         <details class="panel"><summary>Aggregate and index</summary><div class="inline wrap analysis-row"><label>Group by<input id="group-by" placeholder="status"></label><label>Number field<input id="agg-field" placeholder="amount"></label><button id="aggregate" type="button">Aggregate</button><label>Equality index field<input id="index-field" placeholder="customer.id"></label><button id="index" type="button">Build session index</button></div><pre id="agg-result" aria-live="polite"></pre></details>
       </section>
       <section id="files" class="view" aria-labelledby="files-title" hidden>
-        <div class="view-head"><div><p class="eyebrow">Archive</p><h1 id="files-title">Files and directories</h1></div></div>
-        <article class="panel"><div class="inline wrap"><label>Virtual directory<input id="directory" placeholder="Tape root"></label><button id="browse" type="button">Browse</button><button id="parent" type="button">Parent</button><button id="next-files" type="button" disabled>Next page</button></div>
-          <div class="inline wrap upload"><label class="file-button">Stage files<input id="upload" type="file" multiple></label><label class="file-button">Stage folder contents<input id="upload-folder" type="file" webkitdirectory multiple></label></div>
-          <div id="file-results" class="results"></div>
-        </article>
+        <div class="view-head"><h1 id="files-title">Files</h1><div class="inline wrap">
+          <label class="file-button">Upload files<input id="upload" type="file" multiple></label>
+          <label class="file-button">Upload folder<input id="upload-folder" type="file" webkitdirectory multiple></label>
+        </div></div>
+        <div class="file-workspace">
+          <div class="file-workspace-main">
+          <article class="panel">
+            <div id="file-path" class="breadcrumbs" aria-label="Current directory"></div>
+            <form id="browse-form" class="inline wrap"><label>Directory<input id="directory" placeholder="Tape root"></label><label>Find files<input id="file-query" placeholder="Name or path"></label><button type="submit">Browse</button></form>
+            <div id="file-results" class="results"></div>
+            <button id="next-files" type="button" disabled>More files</button>
+          </article>
+          <article class="panel" id="file-inspector">
+            <h2 id="file-title">File preview</h2>
+            <p id="file-info" class="empty">Choose a file to view it.</p>
+            <div id="file-content"></div>
+            <div id="file-actions" class="inline wrap" hidden>
+              <a id="file-download" class="file-button">Download</a><button id="file-rename" type="button">Move or rename</button><button id="file-remove" type="button" class="danger">Delete file</button>
+            </div>
+            <form id="rename-file" class="inline wrap" hidden><label>New path<input id="rename-path" required></label><button class="primary" type="submit">Save path</button></form>
+            <div id="sqlite" hidden>
+              <div class="inline wrap"><label>SQLite table<select id="sqlite-table"></select></label><button id="sqlite-prev" type="button">Previous</button><button id="sqlite-next" type="button">Next</button></div>
+              <p id="sqlite-count" class="empty"></p><div id="sqlite-records" class="table-scroll"></div>
+              <form id="sqlite-editor" hidden>
+                <label for="sqlite-json">Row values</label><textarea id="sqlite-json" rows="8" spellcheck="false"></textarea>
+                <div class="inline wrap"><button id="sqlite-save" class="primary" type="submit">Save row</button><button id="sqlite-delete" class="danger" type="button">Delete row</button><button id="sqlite-new" type="button">New row</button></div>
+              </form>
+            </div>
+          </article>
+          </div>
+          <aside id="tape-map" class="panel" aria-labelledby="tape-map-title">
+            <div class="inline between"><h2 id="tape-map-title">Tape map</h2><a href="/docs/anatomy">Anatomy</a></div>
+            <div class="inline wrap map-controls">
+              <label>View<select id="map-format"><option value="braille">Braille</option><option value="hex">Hex</option></select></label>
+              <label>Display columns<select id="map-width"><option>32</option><option selected>64</option><option>96</option><option>128</option></select></label>
+              <button type="button" id="map-reset">Show whole tape</button>
+            </div>
+            <p id="map-status" class="empty" aria-live="polite">Hover over a file or folder to locate it.</p>
+            <ul class="map-legend" aria-label="Tape map colors">
+              <li class="map-data">Data</li><li class="map-selected">Selected data</li><li class="map-page">Shared page</li>
+              <li class="map-dependency">Shared bytes</li><li class="map-parity">Parity</li><li class="map-recovery">Selected recovery</li>
+              <li class="map-frame">Frame / reference</li><li class="map-index">Index</li><li class="map-metadata">Row address</li><li class="map-checksum">Checksums</li>
+            </ul>
+            <div id="map-rows" class="map-rows" tabindex="0" aria-label="Stored tape rows"></div>
+            <div class="inline wrap map-controls">
+              <button type="button" id="map-prev" disabled>Previous rows</button><button type="button" id="map-next" disabled>Next rows</button>
+              <button type="button" id="map-next-files" hidden>Map next files</button>
+            </div>
+          </aside>
+        </div>
+      </section>
+      <section id="changes" class="view" aria-labelledby="changes-title" hidden>
+        <div class="view-head"><h1 id="changes-title">Staged changes</h1><button id="discard" class="danger" type="button">Discard all staged changes</button></div>
+        <article class="panel"><div id="change-results" class="results"></div><button id="more-changes" type="button" hidden>More changes</button></article>
       </section>
       <section id="maintenance" class="view" aria-labelledby="maintenance-title" hidden>
-        <div class="view-head"><h1 id="maintenance-title">Tape maintenance</h1><div class="inline wrap"><button id="verify" type="button">Verify tape</button><button id="repair" type="button">Repair cells</button><button id="compact" class="primary" type="button">Compact tape</button></div></div>
+        <div class="view-head"><h1 id="maintenance-title">Maintenance</h1><div class="inline wrap"><button id="verify" type="button">Verify tape</button><button id="repair" type="button">Repair cells</button><button id="compact" class="primary" type="button">Compact tape</button></div></div>
         <div id="metrics" class="metrics"></div>
         <article class="panel">
-          <h2>Compaction settings</h2>
+          <h2>Archive settings</h2>
           <p id="maintenance-status" class="empty" aria-live="polite"></p>
           <form id="maintenance-options">
             <div class="inline wrap">
@@ -71,14 +163,22 @@
               <label class="check"><input name="binaryHexPages" type="checkbox">Binary hex fields</label>
               <label class="check"><input name="pagePathReferences" type="checkbox">Path references</label>
               <label class="check"><input name="redundancy" type="checkbox">Reed–Solomon parity</label>
+              <label class="check"><input name="pagePacking" type="checkbox">Pack text pages</label>
+              <label class="check"><input name="dictionary" type="checkbox">Train standalone dictionary</label>
+              <label class="check"><input name="implicitIndex" type="checkbox">Compact index</label>
             </div>
             <div class="inline wrap"><button id="queue-maintenance" type="submit">Queue settings</button><button id="cancel-maintenance" type="button">Cancel queued settings</button><button id="plan-maintenance" type="button">Check workspace</button></div>
           </form>
           <p id="maintenance-plan" class="empty"></p>
           <details><summary>Last applied settings</summary><pre id="maintenance-applied"></pre></details>
         </article>
-        <article class="panel"><h2>Braille preview</h2><pre id="braille" class="braille"></pre></article>
-        <article class="panel"><h2>Operation result</h2><pre id="maintenance-result" aria-live="polite"></pre></article>
+        <article class="panel">
+          <div class="inline between"><h2>Tape preview</h2><a href="/docs/anatomy">Anatomy of a tape</a></div>
+          <div class="inline wrap"><label>View<select id="preview-format"><option value="braille">Braille</option><option value="hex">Hex</option></select></label><label>Display columns<select id="preview-width"><option>32</option><option>64</option><option>96</option><option selected>128</option></select></label><label>Rows<input id="preview-rows" type="number" min="1" max="200" value="8"></label><button id="preview-refresh" type="button">Refresh preview</button></div>
+          <p class="empty">A row holds 128 byte values. Display columns only control wrapping.</p>
+          <pre id="braille" class="braille"></pre>
+        </article>
+        <article class="panel"><h2>Operation result</h2><p id="operation-summary" aria-live="polite"></p><details><summary>Technical details</summary><pre id="maintenance-result"></pre></details></article>
       </section>
     </main>
   </div>

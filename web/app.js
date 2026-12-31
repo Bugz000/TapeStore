@@ -2,39 +2,13 @@
 
 const $ = id => document.getElementById(id)
 const value = id => $(id).value.trim()
-const state = { collection: 'notes', next: null, fileAfter: null, busy: false, readOnly: false }
-
-function json(id, fallback) {
-	const text = value(id)
-	if (!text && fallback !== undefined) return fallback
-	try { return JSON.parse(text) }
-	catch { throw new Error('Enter valid JSON in the ' + (id === 'where' ? 'filter' : 'document editor') + '.') }
-}
-
-function url(route, params = {}) {
-	const query = new URLSearchParams(Object.entries(params).filter(([, item]) => item !== undefined))
-	return '/api/' + route + (query.size ? '?' + query : '')
-}
-
-async function request(route, { params, method = 'GET', data, file } = {}) {
-	const headers = { 'X-TapeStore-Request': 'local' }
-	if (data !== undefined) headers['Content-Type'] = 'application/json'
-	const response = await fetch(url(route, params), { method, headers, body: data !== undefined ? JSON.stringify(data) : file })
-	const result = await response.json()
-	if (!response.ok) throw new Error(result.error || response.statusText)
-	return result
-}
-
-function post(route, data, params = {}) {
-	return request(route, { method: 'POST', data, params })
-}
-
-function notify(message, error = false) {
-	const element = $('notice')
-	element.textContent = message || ''
-	element.dataset.error = String(error)
-	element.hidden = !message
-}
+const state = { mounted: false, readOnly: true, busy: false, view: 'documents', collection: 'notes', pages: [undefined],
+	fileAfter: undefined, stagedOffset: 0, library: '', libraryOffset: 0, file: null, sqliteOffset: 0, sqliteKey: null }
+const tapeMap = { pinned: null, hovered: null, request: null, results: null, timer: null }
+const mapLabels = { data: 'Data cell 1', 'data-alt': 'Data cell 2', 'data-third': 'Data cell 3', selected: 'Selected payload',
+	page: 'Selected shared page', dependency: 'Referenced data', parity: 'Reed–Solomon parity', recovery: 'Parity for selection',
+	frame: 'Selected frame metadata', reference: 'Payload reference', index: 'Segment index', metadata: 'Row address',
+	locator: 'Row address for selection', checksum: 'CRC checksums', 'selected-checksum': 'CRC for selection', padding: 'Unused data capacity' }
 
 function element(tag, text, className) {
 	const node = document.createElement(tag)
@@ -50,6 +24,35 @@ function control(text, action, className) {
 	return button
 }
 
+function json(id, fallback) {
+	const input = value(id)
+	if (!input && fallback !== undefined) return fallback
+	try { return JSON.parse(input) }
+	catch { throw new Error(id === 'where' ? 'Enter valid filter JSON.' : 'Enter valid JSON in the editor.') }
+}
+
+function url(route, params = {}) {
+	const query = new URLSearchParams(Object.entries(params).filter(([, item]) => item !== undefined))
+	return '/api/' + route + (query.size ? '?' + query : '')
+}
+
+async function request(route, { params, method = 'GET', data, file, form, signal } = {}) {
+	const headers = { 'X-TapeStore-Request': 'local' }
+	if (data !== undefined) headers['Content-Type'] = 'application/json'
+	const response = await fetch(url(route, params), { method, headers, signal, body: data !== undefined ? JSON.stringify(data) : form ?? file })
+	const result = await response.json()
+	if (!response.ok) throw new Error(result.error || response.statusText)
+	return result
+}
+
+const post = (route, data, params) => request(route, { method: 'POST', data, params })
+
+function notify(message, error = false) {
+	$('notice').textContent = message || ''
+	$('notice').dataset.error = String(error)
+	$('notice').hidden = !message
+}
+
 function run(action) {
 	return async event => {
 		event?.preventDefault()
@@ -59,62 +62,92 @@ function run(action) {
 		try { await action() }
 		catch (error) {
 			notify(error.message, true)
-			try { await refresh() } catch { /* Keep the action error visible. */ }
+			try { await refresh() } catch { /* Keep the original error visible. */ }
 		} finally { state.busy = false }
 	}
 }
 
-function on(id, action, type = 'click') { $(id).addEventListener(type, run(action)) }
+const on = (id, action, event = 'click') => $(id).addEventListener(event, run(action))
+const fileSize = bytes => bytes < 1024 ? bytes.toLocaleString() + ' B' : (bytes / 1024 ** (bytes < 1024 ** 2 ? 1 : 2)).toLocaleString(undefined, { maximumFractionDigits: 1 }) + (bytes < 1024 ** 2 ? ' KiB' : ' MiB')
+const archiveDirectory = () => $('directory').value.replace(/\\/g, '/').replace(/\/+$/, '')
 
 async function refresh() {
 	const info = await request('info')
+	state.mounted = info.attached
 	state.readOnly = info.readOnly
-	$('tape-name').textContent = info.name
-	$('staged').textContent = info.readOnly ? 'Read only' : `${info.staged.toLocaleString()} staged`
-	$('flush').disabled = info.readOnly || !info.staged
-	$('discard').disabled = info.readOnly || !info.staged
-	for (const id of ['put', 'push', 'patch', 'remove', 'compact', 'repair', 'queue-maintenance', 'cancel-maintenance', 'import', 'upload', 'upload-folder']) $(id).disabled = info.readOnly
+	$('tape-name').textContent = info.name || 'No tape open'
+	$('staged').textContent = !state.mounted ? '' : state.readOnly ? 'Read only' : info.staged ? info.staged.toLocaleString() + ' staged' : ''
+	$('review').hidden = !$('staged').textContent || !info.staged
+	$('flush').hidden = !info.staged
+	$('flush').disabled = state.readOnly
+	$('discard').disabled = state.readOnly || !info.staged
+	$('eject').disabled = !state.mounted
+	$('collection-area').hidden = !state.mounted
+	for (const button of document.querySelectorAll('[data-tape]')) button.disabled = !state.mounted
+	for (const id of ['save', 'merge', 'remove', 'put', 'push', 'patch', 'stage-delete', 'compact', 'repair',
+		'queue-maintenance', 'cancel-maintenance', 'import', 'upload', 'upload-folder']) $(id).disabled = state.readOnly
+	if (!state.mounted) {
+		$('collections').replaceChildren()
+		$('metrics').replaceChildren()
+		return
+	}
 	const collections = await request('collections')
 	$('collections').replaceChildren(...collections.map(name => {
 		const button = control(name, run(() => useCollection(name)))
 		if (name === state.collection) button.setAttribute('aria-current', 'true')
 		return button
 	}))
-	const stats = [
-		['Format', `v${info.format_version}`], ['Redundancy', info.redundancy === 'none' ? 'Checksums only' : info.redundancy],
-		['Rows', info.rows.toLocaleString()], ['Tape size', `${info.tape_bytes.toLocaleString()} bytes`], ['Segments', info.segments.toLocaleString()]
-	]
-	$('metrics').replaceChildren(...stats.map(([name, metric]) => {
+	$('metrics').replaceChildren(...[
+		['Row format', info.row_bytes + ' B · ' + info.row_encoding.toUpperCase()],
+		['Protection', info.redundancy === 'none' ? 'Checksums' : info.redundancy],
+		['Records', info.records.toLocaleString()], ['Tape size', fileSize(info.tape_bytes)], ['Segments', info.segments.toLocaleString()]
+	].map(([label, metric]) => {
 		const card = element('div', undefined, 'metric')
-		card.append(element('span', name), element('strong', metric))
+		card.append(element('span', label), element('strong', metric))
 		return card
 	}))
 }
 
-async function useCollection(name) {
-	if (!name) throw new Error('Enter a collection name.')
-	state.collection = name
-	$('collection').value = name
-	$('documents-title').textContent = name
-	$('doc-id').value = ''
-	$('agg-result').textContent = ''
-	await find()
-	await refresh()
+function drawPath(id, root, directory, action) {
+	const parts = directory ? directory.split('/') : []
+	$(id).replaceChildren(control(root, run(() => action(''))), ...parts.map((name, i) =>
+		control(name, run(() => action(parts.slice(0, i + 1).join('/'))))))
 }
 
-async function find(after) {
-	const options = { where: json('where', {}), limit: Number(value('limit')) || 50 }
-	if (after !== undefined) options.after = after
-	if (value('id-prefix')) options.prefix = value('id-prefix')
-	if (value('sort-field')) options.sort = { field: value('sort-field'), direction: $('sort-desc').checked ? 'desc' : 'asc' }
-	const { results, next } = await post('find', options, { collection: state.collection })
-	state.next = next
-	$('next').disabled = !next
-	$('results').replaceChildren(...(results.length ? results.map(record => {
+async function browseTapes(directory = state.library, offset = 0) {
+	const result = await request('tapes', { params: { directory, offset } })
+	state.library = result.directory
+	state.libraryOffset = result.next
+	$('library-root').textContent = result.root
+	$('create-tape').hidden = !result.canCreate
+	drawPath('library-path', 'Library', result.directory, browseTapes)
+	const items = result.entries.map(entry => {
 		const row = element('div', undefined, 'result-row')
-		row.append(control(record.id, () => showRecord(record), 'record'))
+		row.append(control(entry.directory ? entry.name + '/' : entry.name, run(async () => {
+			if (entry.directory) await browseTapes(entry.path)
+			else await openTape('open', entry.path)
+		}), 'record'))
 		return row
-	}) : [element('p', 'No matching documents.', 'empty')]))
+	})
+	if (offset) $('library-results').append(...items)
+	else $('library-results').replaceChildren(...(items.length ? items : [element('p', 'No tape files in this directory.', 'empty')]))
+	$('library-more').hidden = result.next === null
+}
+
+async function openTape(action, path) {
+	await post('tape/' + action, { path })
+	$('directory').value = ''
+	$('file-query').value = ''
+	clearFile()
+	const collections = await request('collections')
+	await useCollection(collections[0] || 'notes', false)
+	await showView('documents')
+	notify(action === 'create' ? 'Tape created.' : 'Tape opened.')
+}
+
+function clearRecord() {
+	$('doc-id').value = ''
+	$('editor').value = '{}'
 }
 
 function showRecord({ id, document: doc }) {
@@ -123,92 +156,421 @@ function showRecord({ id, document: doc }) {
 }
 
 function documentId() {
-	const id = value('doc-id')
-	if (!id) throw new Error('Enter a document ID.')
+	const id = $('doc-id').value
+	if (!id) throw new Error('Enter a record ID.')
 	return id
+}
+
+async function useCollection(name, open = true) {
+	if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(name)) throw new Error('Use 1–64 letters, digits, dots, underscores or hyphens for the table name.')
+	if (state.collection !== name) {
+		for (const id of ['where', 'id-prefix', 'sort-field']) $(id).value = ''
+		$('sort-desc').checked = false
+	}
+	state.collection = name
+	$('collection').value = name
+	$('documents-title').textContent = name
+	$('agg-result').textContent = ''
+	clearRecord()
+	state.pages = [undefined]
+	if (open) await showView('documents')
+}
+
+function findOptions() {
+	const options = { where: json('where', {}), limit: Number(value('limit')) || 50 }
+	if (value('id-prefix')) options.prefix = value('id-prefix')
+	if (value('sort-field')) options.sort = { field: value('sort-field'), direction: $('sort-desc').checked ? 'desc' : 'asc' }
+	return options
+}
+
+function displayValue(value) {
+	if (value === undefined) return '—'
+	if (typeof value === 'string') return value
+	return JSON.stringify(value)
+}
+
+function renderTable(headers, records, makeRow) {
+	const table = element('table')
+	const head = table.createTHead().insertRow()
+	for (const label of headers) head.append(element('th', label))
+	const body = table.createTBody()
+	for (const record of records) makeRow(body.insertRow(), record)
+	return table
+}
+
+async function find(first = false) {
+	if (first) state.pages = [undefined]
+	const options = { ...findOptions(), after: state.pages.at(-1) }
+	const { results, next } = await post('find', options, { collection: state.collection })
+	state.next = next
+	$('next').disabled = !next
+	$('previous').disabled = state.pages.length <= 1
+	$('result-count').textContent = results.length ? 'Page ' + state.pages.length + ' · ' + results.length.toLocaleString() + ' records' : 'No matching records.'
+	const fields = [...new Set(results.flatMap(row => Object.keys(row.document)))].slice(0, 8)
+	const headers = ['Record ID', ...fields, ...(state.readOnly ? [] : ['Actions'])]
+	$('results').replaceChildren(...(results.length ? [renderTable(headers, results, (tr, item) => {
+		const open = control(item.id, () => showRecord(item), 'record-link')
+		tr.insertCell().append(open)
+		for (const field of fields) {
+			const text = displayValue(Object.hasOwn(item.document, field) ? item.document[field] : undefined)
+			const td = tr.insertCell()
+			td.textContent = text.length > 100 ? text.slice(0, 99) + '…' : text
+			td.title = text.length <= 400 ? text : ''
+		}
+		if (!state.readOnly) {
+			const remove = control('Delete', run(() => deleteDocument(item.id)), 'danger')
+			remove.setAttribute('aria-label', 'Delete record ' + item.id)
+			tr.insertCell().append(remove)
+		}
+	})] : []))
+}
+
+async function saveDocument(merge = false) {
+	const result = await request('document', {
+		method: merge ? 'PATCH' : 'POST', params: { collection: state.collection, id: merge ? documentId() : $('doc-id').value || undefined },
+		data: merge ? { changes: json('editor') } : { document: json('editor') }
+	})
+	showRecord(await request('document', { params: { collection: state.collection, id: result.id } }))
+	await refresh()
+	await find(true)
+	notify('Saved ' + result.id + '.')
+}
+
+async function deleteDocument(id) {
+	const result = await request('document', { method: 'DELETE', params: { collection: state.collection, id } })
+	if ($('doc-id').value === id) clearRecord()
+	await refresh()
+	await find(true)
+	notify(result.deleted ? 'Deleted ' + id + '.' : 'That record is already gone.')
 }
 
 async function stage(route, data, id) {
 	const result = await post(route, data, { collection: state.collection, id })
-	if (result.id && route !== 'delete') $('doc-id').value = result.id
-	if (route === 'delete') $('doc-id').value = ''
+	if (route === 'delete') clearRecord()
+	else if (result.id) $('doc-id').value = result.id
 	await refresh()
-	await find()
-	notify(`${result.id} staged. Flush to commit it to the tape.`)
+	await find(true)
+	notify(result.id + ' staged. Commit changes to save the batch.')
+}
+
+function clearFile() {
+	state.file = null
+	tapeMap.pinned = null
+	tapeMap.hovered = null
+	$('file-title').textContent = 'File preview'
+	$('file-info').textContent = 'Choose a file to view it.'
+	$('file-content').replaceChildren()
+	$('file-actions').hidden = true
+	$('rename-file').hidden = true
+	$('sqlite').hidden = true
+}
+
+function renderTapeMap() {
+	const result = tapeMap.results
+	if (!result) return
+	const hex = value('map-format') === 'hex'
+	const width = Number(value('map-width'))
+	const status = [result.path
+		? result.path + (result.directory ? '/ · ' + result.files + ' files in this batch' : '')
+		: 'Physical tape order. Hover over a file or folder to locate its rows.',
+	result.groupCount ? result.groupCount.toLocaleString() + ' groups · Page ' + (result.page + 1) + ' of ' + result.pages : 'No indexed rows to show.',
+	result.limitedReferences ? 'Some reference targets exceed the preview read budget.' : '',
+	result.encoding === 'binary' ? result.rowBytes + '-byte binary rows.' : 'Legacy ' + result.encoding.toUpperCase() + ' rows shown as decoded byte values.']
+	$('map-status').textContent = status.filter(Boolean).join(' ')
+	$('map-prev').disabled = result.page === 0
+	$('map-next').disabled = result.page + 1 >= result.pages
+	$('map-next-files').hidden = result.nextAfter === undefined
+	const fragment = document.createDocumentFragment()
+	for (const row of result.rows) {
+		const bytes = row.hex?.match(/../g)
+		for (let start = 0; start < 128; start += width) {
+			const line = element('div', undefined, 'map-line')
+			const label = start ? '+' + start : row.offset === null ? 'missing' : '0x' + row.offset.toString(16).toUpperCase()
+			const location = element('span', label, 'map-offset')
+			location.title = 'Segment ' + (row.segment + 1) + ', group ' + row.group + ', stripe ' + (row.stripe + 1) + ', column ' + start
+			const body = element('span', undefined, 'map-values')
+			if (!bytes) body.append(element('span', (hex ? '?? ' : '·').repeat(width), 'map-damaged'))
+			else for (const run of row.runs) {
+				for (let from = Math.max(run.start, start); from < Math.min(run.end, start + width);) {
+					const cell = Math.floor(from / 32)
+					const to = Math.min(run.end, start + width, (cell + 1) * 32)
+					const slice = bytes.slice(from, to)
+					const damaged = row.damaged[cell] === true
+					const content = hex ? slice.join(' ') + ' ' : slice.map(byte => String.fromCharCode(0x2800 + parseInt(byte, 16))).join('')
+					const part = element('span', content, 'map-' + run.kind + (damaged ? ' map-damaged' : ''))
+					part.title = mapLabels[run.kind] + ', columns ' + from + '–' + (to - 1) + (damaged ? ' · CRC mismatch or unreadable row' : '')
+					body.append(part)
+					from = to
+				}
+			}
+			line.append(location, body)
+			fragment.append(line)
+		}
+	}
+	$('map-rows').replaceChildren(fragment)
+}
+
+async function showTapeMap(target = tapeMap.hovered ?? tapeMap.pinned, page = 0) {
+	clearTimeout(tapeMap.timer)
+	tapeMap.request?.abort()
+	const controller = new AbortController()
+	tapeMap.request = controller
+	try {
+		const result = await request('tape-map', { params: { ...target, page }, signal: controller.signal })
+		if (controller.signal.aborted) return
+		tapeMap.results = result
+		renderTapeMap()
+		$('map-rows').scrollTop = 0
+	} catch (error) {
+		if (controller.signal.aborted) return
+		tapeMap.results = null
+		$('map-status').textContent = error.message
+		$('map-rows').replaceChildren()
+		$('map-prev').disabled = $('map-next').disabled = true
+		$('map-next-files').hidden = true
+	}
+}
+
+function focusTapeMap(target) {
+	tapeMap.hovered = target
+	clearTimeout(tapeMap.timer)
+	tapeMap.request?.abort()
+	tapeMap.timer = setTimeout(() => showTapeMap(), 90)
 }
 
 async function browse(after) {
-	const directory = value('directory').replace(/[\\/]+$/, '')
+	const directory = archiveDirectory()
 	$('directory').value = directory
-	const files = await request('files', { params: { directory, after } })
-	state.fileAfter = files.length === 200 ? files.at(-1).name : null
+	const query = value('file-query')
+	let results
+	if (query) {
+		const found = await request('search-files', { params: { query, directory, after } })
+		results = found.results
+		state.fileAfter = found.next
+	} else {
+		const found = await request('files', { params: { directory, after, limit: 201 } })
+		results = found.slice(0, 200)
+		state.fileAfter = found.length > 200 ? results.at(-1).name : null
+	}
+	drawPath('file-path', 'Archive', directory, async path => {
+		$('directory').value = path
+		$('file-query').value = ''
+		clearFile()
+		await browse()
+	})
 	$('next-files').disabled = !state.fileAfter
-	$('file-results').replaceChildren(...(files.length ? files.map(item => {
+	const items = results.map(file => {
 		const row = element('div', undefined, 'result-row')
-		if (item.type === 'directory') row.append(control(item.name + '/', run(async () => { $('directory').value = item.path; await browse() }), 'record'))
-		else {
-			const link = element('a', item.name)
-			link.href = url('file', { path: item.path })
-			row.append(link)
-			if (!state.readOnly) row.append(control('Stage delete', run(async () => {
-				if (!window.confirm(`Stage deletion of ${item.path}?`)) return
-				await post('remove-file', undefined, { path: item.path })
-				await refresh()
-				notify('Deletion staged. Flush to update the archive listing.')
-			}), 'danger'))
+		const target = { path: file.path, directory: file.type === 'directory' }
+		const open = control(target.directory ? file.name + '/' : file.name, run(async () => {
+			if (file.type === 'directory') {
+				$('directory').value = file.path
+				$('file-query').value = ''
+				clearFile()
+				await browse()
+			} else await inspectFile(file.path)
+		}), 'record')
+		row.addEventListener('pointerenter', () => focusTapeMap(target))
+		row.addEventListener('pointerleave', () => focusTapeMap(null))
+		open.addEventListener('focus', () => focusTapeMap(target))
+		open.addEventListener('blur', () => focusTapeMap(null))
+		row.append(open)
+		if (file.type !== 'directory') {
+			const download = element('a', 'Download')
+			download.href = url('file', { path: file.path })
+			download.setAttribute('aria-label', 'Download ' + file.name)
+			row.append(download)
 		}
 		return row
-	}) : [element('p', 'No committed files in this directory.', 'empty')]))
+	})
+	if (after) $('file-results').append(...items)
+	else {
+		$('file-results').replaceChildren(...(items.length ? items : [element('p', 'No matching files.', 'empty')]))
+		tapeMap.hovered = null
+		if (!state.file) tapeMap.pinned = directory ? { path: directory, directory: true } : null
+		void showTapeMap()
+	}
+}
+
+async function inspectFile(path) {
+	tapeMap.pinned = { path, directory: false }
+	void showTapeMap(tapeMap.pinned)
+	const preview = await request('file-preview', { params: { path } })
+	state.file = path
+	$('file-title').textContent = path
+	$('file-info').textContent = fileSize(preview.bytes) + (preview.truncated ? ' · Showing the first 64 KiB' : '')
+	$('file-content').replaceChildren()
+	$('file-actions').hidden = false
+	$('file-download').href = url('file', { path })
+	$('file-rename').disabled = state.readOnly
+	$('file-remove').disabled = state.readOnly
+	$('rename-file').hidden = true
+	$('sqlite').hidden = true
+	if (preview.type === 'application/vnd.sqlite3') {
+		await openSQLite()
+	} else if (preview.type === 'text/plain') {
+		$('file-content').append(element('pre', preview.text, 'preview-text'))
+	} else if (/^(image|audio|video)\//.test(preview.type)) {
+		const type = preview.type.split('/')[0]
+		const media = element(type === 'image' ? 'img' : type)
+		media.src = url('file-inline', { path })
+		if (type === 'image') media.alt = path
+		else { media.controls = true; media.preload = 'metadata' }
+		$('file-content').append(media)
+	} else {
+		$('file-content').append(element('p', 'Binary preview', 'empty'), element('pre', preview.hex.match(/.{1,32}/g)?.join('\n') || 'Empty file'))
+	}
 }
 
 async function upload(id) {
 	const input = $(id)
-	const prefix = value('directory').replace(/[\\/]+$/, '')
-	let count = 0
+	const directory = archiveDirectory()
+	const selected = [...input.files]
+	let uploaded = 0
 	try {
-		for (const file of input.files) {
-			const path = [prefix, file.webkitRelativePath || file.name].filter(Boolean).join('/')
-			await request('file', { method: 'POST', file, params: { path } })
-			count++
+		for (const file of selected) if (file.size > 12 * 1024 ** 2) throw new Error(file.name + ' exceeds the 12 MiB browser upload limit.')
+		let form = new FormData()
+		let paths = []
+		let size = 0
+		async function sendBatch() {
+			if (!paths.length) return
+			form.append('paths', JSON.stringify(paths))
+			const result = await request('upload', { method: 'POST', form })
+			uploaded += result.files
+			notify('Uploaded ' + uploaded + ' of ' + selected.length + ' files.')
+			form = new FormData()
+			paths = []
+			size = 0
 		}
-	} catch (error) { throw new Error(`${count} files staged before upload stopped: ${error.message}`) }
-	finally { input.value = '' }
+		for (const file of selected) {
+			if (paths.length >= 128 || size + file.size > 24 * 1024 ** 2) await sendBatch()
+			paths.push([directory, file.webkitRelativePath || file.name].filter(Boolean).join('/'))
+			form.append('files', file, file.name)
+			size += file.size
+		}
+		await sendBatch()
+	} catch (error) {
+		if (uploaded) {
+			await refresh()
+			await browse()
+			throw new Error('Uploaded ' + uploaded + ' files before stopping. ' + error.message)
+		}
+		throw error
+	} finally { input.value = '' }
 	await refresh()
-	notify(`${count} files staged. Flush to update the archive listing.`)
+	await browse()
+}
+
+async function openSQLite() {
+	const { tables } = await request('sqlite', { params: { path: state.file } })
+	$('sqlite').hidden = false
+	$('sqlite-table').replaceChildren(...tables.map(table => {
+		const option = element('option', table.name)
+		option.value = table.name
+		return option
+	}))
+	if (tables.length) await sqliteRows(0)
+	else $('sqlite-count').textContent = 'This SQLite database has no tables or views.'
+}
+
+function sqliteParams() { return { path: state.file, table: $('sqlite-table').value } }
+
+async function sqliteRows(offset) {
+	const result = await request('sqlite', { params: { ...sqliteParams(), offset } })
+	state.sqliteOffset = offset
+	state.sqliteNext = result.next
+	state.sqliteRevision = result.revision
+	state.sqliteKey = null
+	$('sqlite-prev').disabled = !offset
+	$('sqlite-next').disabled = result.next === null
+	$('sqlite-editor').hidden = !result.editable
+	$('sqlite-json').value = '{}'
+	$('sqlite-save').textContent = 'Insert row'
+	$('sqlite-delete').disabled = true
+	$('sqlite-count').textContent = result.results.length + ' rows' + (result.editable ? '' : ' · Read only')
+	$('sqlite-records').replaceChildren(renderTable([...result.columns, 'Actions'], result.results, (tr, entry) => {
+		for (const field of result.columns) {
+			const td = tr.insertCell()
+			const text = displayValue(entry.values[field])
+			td.textContent = text.length > 100 ? text.slice(0, 99) + '…' : text
+		}
+		tr.insertCell().append(control(result.editable ? 'Edit row' : 'View row', () => {
+			$('sqlite-editor').hidden = false
+			state.sqliteKey = entry.key
+			$('sqlite-json').value = JSON.stringify(entry.values, null, 2)
+			$('sqlite-json').readOnly = !result.editable
+			$('sqlite-save').disabled = !result.editable
+			$('sqlite-save').textContent = 'Save row'
+			$('sqlite-delete').disabled = !result.editable
+			$('sqlite-new').disabled = !result.editable
+		}))
+	}))
+	$('sqlite-json').readOnly = !result.editable
+	$('sqlite-save').disabled = !result.editable
+	$('sqlite-new').disabled = !result.editable
+}
+
+async function reviewChanges(offset = 0) {
+	const { results, next, total } = await request('staged', { params: { offset } })
+	state.stagedOffset = next
+	$('more-changes').hidden = next === null
+	$('discard').disabled = state.readOnly || !total
+	const items = results.map(change => {
+		const item = element('div', undefined, 'result-row')
+		item.append(element('span', (change.action === 'delete' ? 'Delete ' : 'Save ') + (change.path ?? change.collection + ' / ' + change.id)))
+		item.append(control('Discard change', run(async () => {
+			await post('unstage', change)
+			await refresh()
+			await reviewChanges()
+			notify('Staged change discarded.')
+		})))
+		return item
+	})
+	if (offset) $('change-results').append(...items)
+	else $('change-results').replaceChildren(...(items.length ? items : [element('p', 'No staged changes.', 'empty')]))
 }
 
 async function showView(view) {
+	state.view = view
 	for (const button of document.querySelectorAll('[data-view]')) {
 		if (button.dataset.view === view) button.setAttribute('aria-current', 'page')
 		else button.removeAttribute('aria-current')
 	}
 	for (const panel of document.querySelectorAll('.view')) panel.hidden = panel.id !== view
+	if (view === 'library') await browseTapes()
+	if (view === 'documents') { await refresh(); await find(true) }
 	if (view === 'files') await browse()
+	if (view === 'changes') await reviewChanges()
 	if (view === 'maintenance') {
 		await refresh()
-		const [sample] = await Promise.all([request('preview'), showMaintenanceSettings()])
-		$('braille').textContent = sample.rows
+		await Promise.all([showPreview(), showMaintenanceSettings()])
 	}
 }
 
 for (const button of document.querySelectorAll('[data-view]')) button.addEventListener('click', run(() => showView(button.dataset.view)))
-on('use-collection', () => useCollection(value('collection')))
-on('find', () => find())
-on('next', () => find(state.next))
+on('collection-form', () => useCollection(value('collection')), 'submit')
+on('find-form', () => find(true), 'submit')
+on('next', async () => { state.pages.push(state.next); await find() })
+on('previous', async () => { state.pages.pop(); await find() })
+on('new-record', () => { clearRecord(); $('doc-id').focus() })
+on('editor-form', () => saveDocument(), 'submit')
+on('merge', () => saveDocument(true))
+on('remove', () => deleteDocument(documentId()))
 on('lookup', async () => showRecord(await request('document', { params: { collection: state.collection, id: documentId() } })))
 on('put', () => stage('put', { document: json('editor') }, documentId()))
 on('push', () => stage('push', { document: json('editor') }))
 on('patch', () => stage('patch', { changes: json('editor') }, documentId()))
-on('remove', async () => { const id = documentId(); if (window.confirm(`Stage deletion of ${id}?`)) await stage('delete', undefined, id) })
-on('export', () => { window.location.href = url('export', { collection: state.collection }) })
+on('stage-delete', () => stage('delete', undefined, documentId()))
+on('export', () => { window.location.href = url('export', { collection: state.collection, where: JSON.stringify(json('where', {})) }) })
 on('import', async () => {
 	const file = $('import').files[0]
 	if (!file) return
 	try {
+		notify('Importing ' + file.name + '…')
 		const result = await request('import', { method: 'POST', file, params: { collection: state.collection } })
 		await refresh()
-		await find()
-		notify(`${result.imported} records imported and flushed.`)
+		await find(true)
+		notify('Imported ' + result.imported + ' records.')
 	} finally { $('import').value = '' }
 }, 'change')
 on('aggregate', async () => {
@@ -219,27 +581,73 @@ on('aggregate', async () => {
 })
 on('index', async () => {
 	const result = await post('index', { field: value('index-field') }, { collection: state.collection })
-	notify(`Indexed ${result.field}: ${result.distinctValues} values in this session.`)
+	notify('Indexed ' + result.field + ' for this session.')
 })
-on('browse', () => browse())
+on('browse-form', () => browse(), 'submit')
 on('next-files', () => browse(state.fileAfter))
-on('parent', async () => { $('directory').value = value('directory').split('/').slice(0, -1).join('/'); await browse() })
 on('upload', () => upload('upload'), 'change')
 on('upload-folder', () => upload('upload-folder'), 'change')
+on('file-remove', async () => {
+	const path = state.file
+	const result = await request('file', { method: 'DELETE', params: { path } })
+	clearFile()
+	await refresh()
+	await browse()
+	notify(result.deleted ? 'Deleted ' + path + '.' : 'That file is already gone.')
+})
+on('file-rename', () => { $('rename-path').value = state.file; $('rename-file').hidden = false; $('rename-path').focus() })
+on('rename-file', async () => {
+	const result = await post('move-file', { destination: $('rename-path').value }, { path: state.file })
+	await browse()
+	await inspectFile(result.path)
+	await refresh()
+	notify('Saved path ' + result.path + '.')
+}, 'submit')
+on('sqlite-table', () => sqliteRows(0), 'change')
+on('sqlite-prev', () => sqliteRows(Math.max(0, state.sqliteOffset - 50)))
+on('sqlite-next', () => sqliteRows(state.sqliteNext))
+on('sqlite-new', () => {
+	state.sqliteKey = null
+	$('sqlite-json').value = '{}'
+	$('sqlite-save').textContent = 'Insert row'
+	$('sqlite-delete').disabled = true
+	$('sqlite-json').focus()
+})
+on('sqlite-editor', async () => {
+	await post('sqlite', { key: state.sqliteKey, values: json('sqlite-json'), revision: state.sqliteRevision }, sqliteParams())
+	await sqliteRows(state.sqliteOffset)
+	await refresh()
+	notify('Saved SQLite row.')
+}, 'submit')
+on('sqlite-delete', async () => {
+	await request('sqlite', { method: 'DELETE', data: { key: state.sqliteKey, revision: state.sqliteRevision }, params: sqliteParams() })
+	await sqliteRows(state.sqliteOffset)
+	await refresh()
+	notify('Deleted SQLite row.')
+})
+on('library-more', () => browseTapes(state.library, state.libraryOffset))
+on('create-tape', () => {
+	const filename = value('new-tape-name')
+	return openTape('create', [state.library, /\.tape$/i.test(filename) ? filename : filename + '.tape'].filter(Boolean).join('/'))
+}, 'submit')
+on('eject', async () => { await post('tape/eject'); await refresh(); await showView('library'); notify('Tape ejected.') })
+on('review', () => showView('changes'))
+on('more-changes', () => reviewChanges(state.stagedOffset))
 on('flush', async () => {
 	const result = await post('flush')
 	await refresh()
-	if (!$('files').hidden) await browse()
-	notify(`${result.changed} changes committed.`)
+	if (state.view === 'documents') await find(true)
+	if (state.view === 'files') await browse()
+	if (state.view === 'changes') await reviewChanges()
+	notify(result.changed + ' changes committed.')
 })
 on('discard', async () => {
-	if (!window.confirm('Discard all unflushed writes?')) return
 	const result = await post('discard')
 	await refresh()
-	if (!$('documents').hidden) await find()
-	notify(`${result.discarded} staged changes discarded.`)
+	await reviewChanges()
+	notify(result.discarded + ' staged changes discarded.')
 })
-on('verify', async () => { $('maintenance-result').textContent = JSON.stringify(await post('verify'), null, 2) })
+
 const maintenanceControls = () => [...$('maintenance-options').querySelectorAll('[name]')]
 function workspaceBytes() {
 	if (!$('maintenance-workspace').reportValidity()) throw new Error('Enter a workspace between 1 and 256 MiB.')
@@ -251,27 +659,69 @@ async function showMaintenanceSettings(updateFields = true) {
 		for (const input of maintenanceControls()) {
 			if (input.type === 'checkbox') input.checked = info.desired[input.name]
 			else input.value = info.desired[input.name]
+			input.disabled = state.readOnly
 		}
 		$('maintenance-profile').value = ''
+		$('maintenance-profile').disabled = state.readOnly
 	}
 	$('cancel-maintenance').disabled = state.readOnly || !info.pending
-	$('maintenance-status').textContent = info.pending ? 'Settings queued. They become applied after compaction covers the whole tape.' : 'No queued changes.'
-	$('maintenance-applied').textContent = info.applied ? JSON.stringify(info.applied, null, 2) : 'This tape has no maintenance settings checkpoint yet.'
+	$('maintenance-status').textContent = info.pending ? 'Settings queued. A whole-tape compaction applies them.' : 'No queued changes.'
+	$('maintenance-applied').textContent = info.applied ? JSON.stringify(info.applied, null, 2) : 'No settings have been applied by maintenance yet.'
 	const { plan } = info
-	const mib = count => (count / (1024 * 1024)).toFixed(2) + ' MiB'
-	$('maintenance-plan').textContent = `${plan.eligible_segments} eligible suffix segments (${mib(plan.region_bytes)}). ${plan.prefix_segments} earlier segments outside this pass. Journal growth is capped at ${mib(plan.maximum_tape_growth)}.`
+	$('maintenance-plan').textContent = plan.eligible_segments + ' eligible segments (' + fileSize(plan.region_bytes) + '). ' +
+		plan.prefix_segments + ' earlier segments outside this pass. Maximum journal growth ' + fileSize(plan.maximum_tape_growth) + '.'
 }
-on('repair', async () => {
-	$('maintenance-result').textContent = JSON.stringify(await post('repair'), null, 2)
-	await showView('maintenance')
-})
+async function showPreview() {
+	if (!$('preview-rows').reportValidity()) throw new Error('Enter between 1 and 200 preview rows.')
+	const format = value('preview-format')
+	const { rows } = await request('preview', { params: { rows: value('preview-rows'), format } })
+	const width = Number(value('preview-width'))
+	$('braille').textContent = rows.trimEnd().split('\n').flatMap(row => {
+		const cells = format === 'hex' ? row.split(' ') : [...row]
+		const lines = []
+		for (let start = 0; start < cells.length; start += width) lines.push(cells.slice(start, start + width).join(format === 'hex' ? ' ' : ''))
+		return lines
+	}).join('\n')
+}
+async function maintain(route, wait, summarize, input) {
+	$('operation-summary').textContent = wait
+	$('maintenance-result').textContent = ''
+	try {
+		const result = await post(route, input)
+		$('operation-summary').textContent = summarize(result)
+		$('maintenance-result').textContent = JSON.stringify(result, null, 2)
+		await refresh()
+		await Promise.all([showMaintenanceSettings(), showPreview()])
+	} catch (error) {
+		$('operation-summary').textContent = error.message
+		throw error
+	}
+}
+on('verify', () => maintain('verify', 'Verifying tape…', result => result.repairable ?
+	'Verified ' + result.verified_records.toLocaleString() + ' records. ' + (result.damaged_cells || 0) + ' damaged cells.' : 'Tape has unrecoverable damage.'))
+on('repair', () => maintain('repair', 'Repairing cells…', result => 'Repaired ' + result.repaired_rows + ' rows. ' + result.missing_rows + ' missing rows remain.'))
+on('compact', () => maintain('compact', 'Auditing and compacting tape…', result => result.changed ?
+	'Reclaimed ' + fileSize(result.reclaimed_bytes) + '. Repaired ' + result.repaired_rows + ' rows.' : result.deferred || 'No space reclaimed.', { workspaceBytes: workspaceBytes() }))
 on('maintenance-options', async () => {
-	const settings = Object.fromEntries(maintenanceControls().map(input => [input.name, input.type === 'checkbox' ? input.checked : input.type === 'number' ? Number(input.value) : input.value]))
+	const settings = Object.fromEntries(maintenanceControls().map(input => [input.name,
+		input.type === 'checkbox' ? input.checked : input.type === 'number' ? Number(input.value) : input.value]))
 	await post('maintenance-settings', settings)
 	await showMaintenanceSettings()
 }, 'submit')
 on('cancel-maintenance', async () => { await post('maintenance-settings', null); await showMaintenanceSettings() })
 on('plan-maintenance', () => showMaintenanceSettings(false))
+on('preview-refresh', showPreview)
+on('preview-width', showPreview, 'change')
+on('preview-format', showPreview, 'change')
+for (const id of ['map-width', 'map-format']) $(id).addEventListener('change', renderTapeMap)
+on('map-reset', () => { tapeMap.pinned = tapeMap.hovered = null; return showTapeMap(null) })
+on('map-prev', () => showTapeMap(tapeMap.pinned, Math.max(0, (tapeMap.results?.page ?? 0) - 1)))
+on('map-next', () => showTapeMap(tapeMap.pinned, (tapeMap.results?.page ?? 0) + 1))
+on('map-next-files', () => {
+	if (!tapeMap.results?.nextAfter) return
+	tapeMap.pinned = { path: tapeMap.results.path, directory: true, after: tapeMap.results.nextAfter }
+	return showTapeMap(tapeMap.pinned)
+})
 on('maintenance-profile', () => {
 	const preset = { fast: ['deflate', 1, 24, false, false], balanced: ['brotli', 6, 24, true, false], dense: ['best', 7, 48, true, true] }[value('maintenance-profile')]
 	if (!preset) return
@@ -283,11 +733,10 @@ on('maintenance-profile', () => {
 	controls.deduplicateRecords.checked = deduplicate
 	controls.deltaRecords.checked = delta
 }, 'change')
-on('compact', async () => {
-	$('maintenance-result').textContent = 'Auditing and compacting the eligible region…'
-	try { $('maintenance-result').textContent = JSON.stringify(await post('compact', { workspaceBytes: workspaceBytes() }), null, 2) }
-	catch (error) { $('maintenance-result').textContent = error.message; throw error }
-	await showView('maintenance')
-})
 
-run(async () => { await refresh(); await find() })()
+run(async () => {
+	await refresh()
+	if (!state.mounted) return showView('library')
+	const collections = await request('collections')
+	await useCollection(collections[0] || 'notes')
+})()

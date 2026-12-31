@@ -2468,6 +2468,62 @@ class TapeStore {
 		return { frame: raw.subarray(meta.pageOffset, meta.pageOffset + meta.pageLength), headerBytes }
 	}
 
+	_mapFrame(entry, budget, dependency = false) {
+		const { frameOffset: start, frameLength: length, pageOffset, kind } = entry
+		const end = start + length
+		const span = (start, end, kind) => ({ start, end, kind: dependency ? 'dependency' : kind })
+		if (pageOffset !== undefined) return [span(start, end, 'page')]
+		if (length < FRAME_HEADER_BYTES || budget.bytes < FRAME_HEADER_BYTES) {
+			budget.limited = true
+			return [span(start, end, 'selected')]
+		}
+		const header = this._readRange(start, FRAME_HEADER_BYTES)
+		budget.bytes -= header.length
+		const reference = header.subarray(0, 4).equals(PAYLOAD_REFERENCE_MAGIC)
+		if (!reference && !header.subarray(0, 4).equals(FRAME_MAGIC)) return [span(start, end, 'selected')]
+		const bodyStart = start + FRAME_HEADER_BYTES + header.readUInt16BE(14) + header.readUInt16BE(16) + header.readUInt16BE(18)
+		if (bodyStart > end) return [span(start, end, 'selected')]
+		const spans = [span(start, bodyStart, 'frame')]
+		if (bodyStart < end) spans.push(span(bodyStart, end, reference ? 'reference' : kind === 'directory' ? 'frame' : 'selected'))
+		const mode = header[5]
+		if ((mode & 3) === 3 && start && budget.bytes >= FRAME_HEADER_BYTES) {
+			const dictionary = this._readRange(0, FRAME_HEADER_BYTES)
+			budget.bytes -= dictionary.length
+			if (dictionary.subarray(0, 4).equals(DICTIONARY_MAGIC)) {
+				const dictionaryEnd = frameLengthFromHeader(dictionary)
+				if (dictionaryEnd <= start) spans.unshift({ start: 0, end: dictionaryEnd, kind: 'dependency' })
+			}
+		}
+		if (!reference && !(mode & FRAME_BLOCK_REFERENCES)) return spans
+		if (end - bodyStart > budget.bytes || dependency && reference) {
+			budget.limited = true
+			return spans
+		}
+		const stored = this._readRange(bodyStart, end - bodyStart)
+		budget.bytes -= stored.length
+		if (reference) {
+			const reader = pageReader(stored)
+			const offset = reader.number()
+			const length = reader.number()
+			const pageOffset = reader.number() - 1
+			if (length >= FRAME_HEADER_BYTES && offset + length <= start) {
+				spans.unshift(...this._mapFrame({ frameOffset: offset, frameLength: length, pageOffset: pageOffset < 0 ? undefined : pageOffset }, budget, true))
+			}
+		} else {
+			for (let cursor = 0; cursor + 2 <= stored.length;) {
+				const type = stored[cursor++]
+				const length = stored[cursor++]
+				if (type === 0) cursor += length
+				else if (type === 1 && cursor + 8 <= stored.length) {
+					const offset = Number(stored.readBigUInt64BE(cursor))
+					if (offset + length <= bodyStart + cursor - 2) spans.unshift({ start: offset, end: offset + length, kind: 'dependency' })
+					cursor += 8
+				} else break
+			}
+		}
+		return spans
+	}
+
 	_cachedPage(offset, length) {
 		let page = this.pageCache.get(offset)
 		if (page) this.pageCache.delete(offset)

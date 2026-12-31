@@ -147,11 +147,82 @@ class TapeDB {
 	put(collection, id, document) { return this.batch(collection, [{ op: 'put', id, document }])[0] }
 	push(collection, document) { return this.batch(collection, [{ op: 'push', document }])[0] }
 	delete(collection, id) { return this.batch(collection, [{ op: 'delete', id }])[0] }
+	saveDocument(collection, id = randomUUID(), document) {
+		const key = documentPath(collection, id)
+		const { json } = normalizeDocument(document)
+		const commit = this._commitChanges(new Map([[key, { value: json, contentType: 'application/json' }]]))
+		return { id, commit }
+	}
+	deleteDocument(collection, id) {
+		return { id, ...this._deleteCommitted(documentPath(collection, id)) }
+	}
 
 	patch(collection, id, changes) {
+		return this.put(collection, id, this._mergeDocument(collection, id, changes))
+	}
+	mergeDocument(collection, id, changes) {
+		return this.saveDocument(collection, id, this._mergeDocument(collection, id, changes))
+	}
+	_mergeDocument(collection, id, changes) {
 		const existing = this.get(collection, id)
 		if (!existing) throw new TapeDBError('document not found', 404)
-		return this.put(collection, id, { ...existing.document, ...JSON.parse(normalizeDocument(changes).json) })
+		return { ...existing.document, ...JSON.parse(normalizeDocument(changes).json) }
+	}
+
+	_commitChanges(changes) {
+		this.store.assertOpen()
+		if (this.store.readOnly) throw new TapeDBError('database is read-only', 403)
+		if (this.store.pending.size) throw new TapeDBError('the tape has pending writes outside this workspace', 409)
+		let result
+		try {
+			for (const [key, entry] of changes) {
+				if (entry.deleted) this.store.delete(key)
+				else this.store.add({ path: key, value: entry.value, contentType: entry.contentType })
+			}
+			result = this.store.commit()
+		} catch (error) {
+			this.store.pending.clear()
+			throw error
+		}
+		for (const key of changes.keys()) this._removeDraft(key)
+		return result
+	}
+
+	_deleteCommitted(key) {
+		if (this.store.readOnly) throw new TapeDBError('database is read-only', 403)
+		if (this.store.stat(key)?.kind === 'record') {
+			return { deleted: true, commit: this._commitChanges(new Map([[key, { deleted: true }]])) }
+		}
+		return { deleted: this._removeDraft(key) }
+	}
+
+	_removeDraft(key) {
+		const entry = this.pending.get(key)
+		if (entry) {
+			this.pending.delete(key)
+			this.pendingBytes -= entry.bytes
+		}
+		const collection = key.startsWith(ROOT + '/') ? key.split('/')[1] : null
+		for (const index of this.indexes.get(collection)?.values() ?? []) index.dirty = true
+		return Boolean(entry)
+	}
+
+	stagedChanges({ offset = 0, limit = 100 } = {}) {
+		const max = Math.min(1000, Math.max(1, Number(limit) || 100))
+		const start = Math.max(0, Math.floor(Number(offset) || 0))
+		const results = [...this.pending.entries()].slice(start, start + max).map(([key, entry]) => {
+			const action = entry.deleted ? 'delete' : 'save'
+			if (!key.startsWith(ROOT + '/')) return { path: key, action }
+			const [, collection, filename] = key.split('/')
+			return { collection, id: Buffer.from(filename.slice(0, -5), 'hex').toString('utf8'), action }
+		})
+		return { results, total: this.pending.size, next: start + results.length < this.pending.size ? start + results.length : null }
+	}
+
+	unstage({ collection, id, path } = {}) {
+		if (this.store.readOnly) throw new TapeDBError('database is read-only', 403)
+		const key = path === undefined ? documentPath(collection, id) : archivePath(path)
+		return { removed: this._removeDraft(key) }
 	}
 
 	batch(collection, operations) {
@@ -407,6 +478,11 @@ class TapeDB {
 
 	getFile(path) { return this._get(archivePath(path)) }
 
+	fileMap(path, options) {
+		const { inspectTape } = require('./tape-map')
+		return inspectTape(this.store, { ...options, path: path === undefined ? undefined : archivePath(path) })
+	}
+
 	putFile(path, data) {
 		path = archivePath(path)
 		if (!Buffer.isBuffer(data)) throw invalid('file data must be a Buffer')
@@ -421,10 +497,55 @@ class TapeDB {
 		this._stage(new Map([[path, { deleted: true, bytes: 0 }]]), this.pendingBytes - (this.pending.get(path)?.bytes ?? 0))
 		return { path }
 	}
+	removeFile(path) {
+		path = archivePath(path)
+		return { path, ...this._deleteCommitted(path) }
+	}
+	storeFiles(files) {
+		if (!Array.isArray(files) || !files.length || files.length > 1000) throw invalid('upload must contain 1–1,000 files')
+		const changes = new Map()
+		let bytes = 0
+		for (const { path, data } of files) {
+			const key = archivePath(path)
+			if (changes.has(key)) throw invalid('duplicate upload path ' + key)
+			if (!Buffer.isBuffer(data)) throw invalid('file data must be a Buffer')
+			bytes += data.length
+			if (bytes > MAX_PENDING) throw new TapeDBError('upload exceeds 64 MiB', 413)
+			changes.set(key, { value: data, contentType: 'application/octet-stream' })
+		}
+		return { files: changes.size, bytes, commit: this._commitChanges(changes) }
+	}
+
+	moveFile(from, to) {
+		from = archivePath(from)
+		to = archivePath(to)
+		const source = this.store.get(from)
+		if (!source) throw new TapeDBError('file not found', 404)
+		if (from === to) return { path: to, changed: 0 }
+		const target = this.store.stat(to)
+		if (target && target.kind !== 'tombstone' || this.pending.has(from) || this.pending.has(to)) throw new TapeDBError('destination exists or a path has a staged change', 409)
+		return { path: to, commit: this._commitChanges(new Map([[from, { deleted: true }],
+			[to, { value: source.data, contentType: source.contentType }]])) }
+	}
 
 	listFiles(directory = '', { after, limit = 100 } = {}) {
 		if (directory) archivePath(directory)
 		return this.store.list(directory, { after, limit: 10000 }).filter(item => item.name.toLowerCase() !== ROOT && !item.deleted).slice(0, limit)
+	}
+	searchFiles(query, { directory = '', after = '' } = {}) {
+		if (typeof query !== 'string' || !query.trim() || query.length > 512) throw invalid('enter a filename or path to search')
+		const prefix = directory ? archivePath(directory) : ''
+		const needle = query.toLowerCase()
+		const results = []
+		for (const entry of this.store.entries({ prefix, after })) {
+			if (entry.path.toLowerCase().startsWith(ROOT + '/') || !entry.path.toLowerCase().includes(needle)) continue
+			results.push({ path: entry.path, name: entry.path, type: 'file' })
+			if (results.length > 200) break
+		}
+		const more = results.length > 200
+		if (more) results.pop()
+		const next = more ? results.at(-1).path.slice(prefix ? prefix.length + 1 : 0) : null
+		return { results, next }
 	}
 
 	info() { return { ...this.store.describe(), readOnly: this.store.readOnly, staged: this.pending.size, stagedBytes: this.pendingBytes } }

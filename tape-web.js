@@ -3,16 +3,20 @@
 const http = require('node:http')
 const fs = require('node:fs')
 const path = require('node:path')
+const { isUtf8 } = require('node:buffer')
 const { Readable } = require('node:stream')
 const { pipeline } = require('node:stream/promises')
 const { TapeDB, TapeDBError } = require('./tape-db')
 const { postgrest } = require('./tape-postgrest')
 const { TapeStore } = require('./tape-store')
+const { browseSQLite, editSQLite } = require('./tape-sqlite')
 
 const EDIT_LIMIT = 12 * 1024 * 1024
 const IMPORT_LIMIT = 32 * 1024 * 1024
 const assets = {
 	'/': ['index.html', 'text/html; charset=utf-8'],
+	'/docs': ['docs.html', 'text/html; charset=utf-8'],
+	'/docs/anatomy': ['anatomy.html', 'text/html; charset=utf-8'],
 	'/app.js': ['app.js', 'text/javascript; charset=utf-8'],
 	'/style.css': ['style.css', 'text/css; charset=utf-8']
 }
@@ -55,6 +59,55 @@ function attachment(response, name, type) {
 	response.writeHead(200, { 'Content-Type': type, 'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(name).replace(/['()]/g, c => '%' + c.charCodeAt(0).toString(16))}` })
 }
 
+function previewType(data) {
+	if (data.subarray(0, 16).equals(Buffer.from('SQLite format 3\0'))) return 'application/vnd.sqlite3'
+	if (data.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) return 'image/png'
+	if (data.subarray(0, 3).equals(Buffer.from('ffd8ff', 'hex'))) return 'image/jpeg'
+	if (['GIF87a', 'GIF89a'].includes(data.toString('latin1', 0, 6))) return 'image/gif'
+	if (data.toString('latin1', 0, 4) === 'RIFF') {
+		const format = data.toString('latin1', 8, 12)
+		if (format === 'WEBP') return 'image/webp'
+		if (format === 'WAVE') return 'audio/wav'
+	}
+	if (data.toString('latin1', 4, 8) === 'ftyp') return 'video/mp4'
+	if (data.toString('latin1', 0, 3) === 'ID3') return 'audio/mpeg'
+	return null
+}
+
+function filePreview(file) {
+	const { data } = file
+	const result = { path: file.path, bytes: data.length }
+	const media = previewType(data)
+	if (media) return { ...result, type: media }
+	const limit = 64 * 1024
+	let sample = data.subarray(0, limit)
+	for (let i = 0; data.length > limit && i < 3 && !isUtf8(sample); i++) sample = sample.subarray(0, -1)
+	if (isUtf8(sample)) {
+		const text = sample.toString('utf8')
+		if (!/[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(text)) return { ...result, type: 'text/plain', text, truncated: sample.length < data.length }
+	}
+	return { ...result, type: 'application/octet-stream', hex: data.subarray(0, 256).toString('hex') }
+}
+
+async function upload(request) {
+	const contentType = request.headers['content-type'] || ''
+	if (!/^multipart\/form-data(?:\s*;|$)/i.test(contentType)) throw new TapeDBError('expected a multipart file upload', 415)
+	const bytes = await body(request, IMPORT_LIMIT)
+	let form
+	let paths
+	try {
+		form = await new Response(bytes, { headers: { 'Content-Type': contentType } }).formData()
+		paths = JSON.parse(form.get('paths'))
+	} catch { throw new TapeDBError('invalid multipart upload', 400) }
+	const files = form.getAll('files')
+	if (!Array.isArray(paths) || paths.length !== files.length || !files.length || files.length > 128) throw new TapeDBError('upload requires 1–128 files and matching paths', 400)
+	return Promise.all(files.map(async (file, i) => {
+		if (!(file instanceof File)) throw new TapeDBError('upload part is not a file', 400)
+		if (file.size > EDIT_LIMIT) throw new TapeDBError('a file exceeds the 12 MiB upload limit', 413)
+		return { path: paths[i], data: Buffer.from(await file.arrayBuffer()) }
+	}))
+}
+
 async function route(db, request, response, url) {
 	const get = key => url.searchParams.get(key) ?? undefined
 	const collection = get('collection')
@@ -65,6 +118,9 @@ async function route(db, request, response, url) {
 		case 'GET /api/maintenance': return send(response, db.maintenance(get('workspace') === undefined ? undefined : Number(get('workspace'))))
 		case 'GET /api/collections': return send(response, db.collections())
 		case 'GET /api/document': return send(response, requireRow(db.get(collection, id)))
+		case 'POST /api/document': return send(response, db.saveDocument(collection, id, (await jsonBody(request)).document), id === undefined ? 201 : 200)
+		case 'PATCH /api/document': return send(response, db.mergeDocument(collection, id, (await jsonBody(request)).changes))
+		case 'DELETE /api/document': return send(response, db.deleteDocument(collection, id))
 		case 'POST /api/put': {
 			const { document } = await jsonBody(request)
 			return send(response, db.put(collection, id, document))
@@ -86,18 +142,33 @@ async function route(db, request, response, url) {
 		case 'POST /api/index': return send(response, db.index(collection, (await jsonBody(request)).field))
 		case 'POST /api/flush': return send(response, db.flush())
 		case 'POST /api/discard': return send(response, db.discard())
+		case 'GET /api/staged': return send(response, db.stagedChanges({ offset: get('offset'), limit: get('limit') }))
+		case 'POST /api/unstage': return send(response, db.unstage(await jsonBody(request)))
 		case 'POST /api/verify': return send(response, db.verify())
 		case 'POST /api/repair': return send(response, db.repair())
 		case 'POST /api/maintenance-settings': return send(response, db.queueMaintenance(await jsonBody(request)))
 		case 'POST /api/compact': return send(response, db.compact(request.headers['content-type'] ? { workspaceBytes: (await jsonBody(request)).workspaceBytes } : undefined))
 		case 'GET /api/export': {
-			db.find(collection, { limit: 1 })
+			let where
+			try { if (get('where') !== undefined) where = JSON.parse(get('where')) }
+			catch { throw new TapeDBError('invalid export filter JSON', 400) }
+			db.find(collection, { where, limit: 1 })
 			attachment(response, collection + '.ndjson', 'application/x-ndjson')
-			await pipeline(Readable.from(db.exportJSONL(collection)), response)
+			await pipeline(Readable.from(db.exportJSONL(collection, { where })), response)
 			return
 		}
 		case 'POST /api/import': return send(response, await db.importJSONL(collection, Readable.from([await body(request, IMPORT_LIMIT)])))
-		case 'GET /api/files': return send(response, db.listFiles(get('directory') || '', { after: get('after'), limit: 200 }))
+		case 'GET /api/files': return send(response, db.listFiles(get('directory') || '', { after: get('after'), limit: Math.max(1, Math.min(1000, Number(get('limit')) || 200)) }))
+		case 'GET /api/search-files': return send(response, db.searchFiles(get('query'), { directory: get('directory'), after: get('after') }))
+		case 'GET /api/file-preview': return send(response, filePreview(requireRow(db.getFile(get('path')))))
+		case 'GET /api/file-inline': {
+			const file = requireRow(db.getFile(get('path')))
+			const type = previewType(file.data)
+			if (!type || !/^(image|audio|video)\//.test(type)) throw new TapeDBError('this file has no inline media preview', 415)
+			response.writeHead(200, { 'Content-Type': type, 'Content-Length': file.data.length })
+			response.end(file.data)
+			return
+		}
 		case 'GET /api/file': {
 			const file = requireRow(db.getFile(get('path')))
 			attachment(response, path.posix.basename(file.path), 'application/octet-stream')
@@ -105,15 +176,52 @@ async function route(db, request, response, url) {
 			return
 		}
 		case 'POST /api/file': return send(response, db.putFile(get('path'), await body(request, EDIT_LIMIT)), 201)
+		case 'POST /api/upload': return send(response, db.storeFiles(await upload(request)), 201)
+		case 'POST /api/move-file': return send(response, db.moveFile(get('path'), (await jsonBody(request)).destination))
+		case 'DELETE /api/file': return send(response, db.removeFile(get('path')))
+		case 'GET /api/sqlite': return send(response, browseSQLite(db, get('path'), get('table'), get('offset')))
+		case 'POST /api/sqlite': return send(response, editSQLite(db, get('path'), get('table'), await jsonBody(request)))
+		case 'DELETE /api/sqlite': return send(response, editSQLite(db, get('path'), get('table'), await jsonBody(request), true))
 		case 'POST /api/remove-file': return send(response, db.deleteFile(get('path')))
-		case 'GET /api/preview': return send(response, { rows: TapeStore.preview(db.store.filePath) })
+		case 'GET /api/preview': {
+			const format = get('format') ?? 'braille'
+			const count = get('rows') === undefined ? 8 : Number(get('rows'))
+			if (!['braille', 'hex'].includes(format) || !Number.isInteger(count) || count < 1 || count > 200)
+				throw new TapeDBError('choose Braille or hex and 1–200 rows', 400)
+			return send(response, { rows: TapeStore.preview(db.store.filePath, count, format) })
+		}
+		case 'GET /api/tape-map': {
+			const page = Number(get('page') ?? 0)
+			if (!Number.isSafeInteger(page) || page < 0) throw new TapeDBError('page must be a nonnegative integer', 400)
+			return send(response, db.fileMap(get('path'), { page, directory: get('directory') === 'true', after: get('after') }))
+		}
 		default: throw new TapeDBError('route not found', 404)
 	}
 }
 
-function makeServer(db) {
+function libraryPath(root, relative, creating = false) {
+	if (typeof relative !== 'string' || path.isAbsolute(relative)) throw new TapeDBError('use a path inside the tape library', 400)
+	const candidate = path.resolve(root, relative)
+	const inRoot = value => {
+		const fromRoot = path.relative(root, value)
+		return fromRoot !== '..' && !fromRoot.startsWith('..' + path.sep) && !path.isAbsolute(fromRoot)
+	}
+	if (!inRoot(candidate)) throw new TapeDBError('path is outside the tape library', 403)
+	let actual
+	try { actual = creating ? path.join(fs.realpathSync(path.dirname(candidate)), path.basename(candidate)) : fs.realpathSync(candidate) }
+	catch (error) { if (error.code === 'ENOENT') throw new TapeDBError('library path not found', 404); throw error }
+	if (!inRoot(actual)) throw new TapeDBError('path is outside the tape library', 403)
+	return actual
+}
+
+function makeServer(db, { library = db ? path.dirname(db.store.filePath) : process.cwd(), readOnly = db?.store.readOnly ?? false } = {}) {
+	const root = fs.realpathSync(library)
+	let tape = db
 	let writes = Promise.resolve()
-	return http.createServer({ requestTimeout: 30000 }, async (request, response) => {
+	let activeRequests = 0
+	const status = () => tape ? { ...tape.info(), attached: true, name: path.basename(tape.store.filePath),
+		libraryPath: path.relative(root, tape.store.filePath).split(path.sep).join('/') } : { attached: false, readOnly: true, staged: 0 }
+	const server = http.createServer({ requestTimeout: 30000 }, async (request, response) => {
 		response.setHeader('X-Content-Type-Options', 'nosniff')
 		response.setHeader('Cache-Control', 'no-store')
 		response.setHeader('Content-Security-Policy', "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
@@ -126,7 +234,46 @@ function makeServer(db) {
 			const url = new URL(request.url, `http://${host}`)
 			rest = url.pathname.startsWith('/rest/v1/')
 			if (rest || url.pathname.startsWith('/api/')) {
-				const action = () => rest ? postgrest(db, request, response, url, { jsonBody, send }) : route(db, request, response, url)
+				const action = async () => {
+					const key = request.method + ' ' + url.pathname
+					if (key === 'GET /api/info') return send(response, status())
+					if (key === 'GET /api/tapes') {
+						const directory = libraryPath(root, url.searchParams.get('directory') ?? '')
+						if (!fs.statSync(directory).isDirectory()) throw new TapeDBError('choose a directory', 400)
+						const entries = fs.readdirSync(directory, { withFileTypes: true })
+							.filter(entry => entry.isDirectory() || entry.isFile() && /\.(tape|bin)$/i.test(entry.name))
+							.sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || a.name.localeCompare(b.name))
+							.map(entry => ({ name: entry.name, path: path.relative(root, path.join(directory, entry.name)).split(path.sep).join('/'), directory: entry.isDirectory() }))
+						const offset = Math.max(0, Math.floor(Number(url.searchParams.get('offset')) || 0))
+						return send(response, { root, directory: path.relative(root, directory).split(path.sep).join('/'),
+							entries: entries.slice(offset, offset + 200), next: offset + 200 < entries.length ? offset + 200 : null, canCreate: !readOnly })
+					}
+					if (['POST /api/tape/open', 'POST /api/tape/create', 'POST /api/tape/eject'].includes(key)) {
+						const eject = key.endsWith('/eject')
+						const create = key.endsWith('/create')
+						const input = eject ? {} : await jsonBody(request)
+						if (tape?.pending.size) throw new TapeDBError('commit or discard staged changes before switching tapes', 409)
+						if (activeRequests) throw new TapeDBError('wait for the current tape request to finish', 409)
+						if (create && readOnly) throw new TapeDBError('the workspace is read-only', 403)
+						let next = null
+						if (!eject) {
+							const file = libraryPath(root, input?.path, create)
+							if (!/\.(tape|bin)$/i.test(file)) throw new TapeDBError('choose a .tape or .bin file', 400)
+							if (create && fs.existsSync(file)) throw new TapeDBError('a tape with that name already exists', 409)
+							if (!create && !fs.statSync(file).isFile()) throw new TapeDBError('choose a tape file', 400)
+							if (!create && tape && fs.realpathSync(tape.store.filePath) === file) return send(response, status())
+							next = TapeDB.open(file, { create, readOnly, redundancy: input?.redundancy !== false })
+						}
+						tape?.close()
+						tape = next
+						return send(response, status(), create ? 201 : 200)
+					}
+					if (!tape) throw new TapeDBError('open a tape first', 409)
+					activeRequests++
+					try {
+						return await (rest ? postgrest(tape, request, response, url, { jsonBody, send }) : route(tape, request, response, url))
+					} finally { activeRequests-- }
+				}
 				if (['GET', 'HEAD', 'OPTIONS'].includes(request.method)) await action()
 				else {
 					if (!rest && request.headers['x-tapestore-request'] !== 'local') throw new TapeDBError('write requests require X-TapeStore-Request: local', 403)
@@ -138,6 +285,8 @@ function makeServer(db) {
 			}
 			const asset = Object.hasOwn(assets, url.pathname) && assets[url.pathname]
 			if (request.method !== 'GET' || !asset) throw new TapeDBError('page not found', 404)
+			if (url.pathname === '/docs/anatomy') response.setHeader('Content-Security-Policy',
+				"sandbox allow-scripts allow-downloads; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 			const [name, type] = asset
 			const contents = await fs.promises.readFile(path.join(__dirname, 'web', name))
 			response.writeHead(200, { 'Content-Type': type })
@@ -147,17 +296,25 @@ function makeServer(db) {
 			else send(response, rest ? { code: 'TAPESTORE', message: error.message, details: null, hint: null } : { error: error.message }, error.status || 500)
 		}
 	})
+	server.once('close', () => tape?.close())
+	return server
 }
 
-function run([file, ...args]) {
-	if (!file || file === '--help') {
-		console.log('Usage: node tape-web.js <tape> [--port 8787] [--create] [--read-only] [--no-parity]')
+function run(args) {
+	if (!args.length || args.includes('--help')) {
+		console.log('Usage: node tape-web.js [tape] [--port 8787] [--library <directory>] [--create] [--read-only] [--no-parity]')
 		return
 	}
+	const file = args[0]?.startsWith('--') ? null : args.shift()
 	let port = 8787
+	let library
 	const options = {}
 	for (let i = 0; i < args.length; i++) {
 		if (args[i] === '--port') port = Number(args[++i])
+		else if (args[i] === '--library') {
+			library = args[++i]
+			if (!library || library.startsWith('--')) throw new Error('--library needs a directory')
+		}
 		else if (args[i] === '--create') options.create = true
 		else if (args[i] === '--read-only') options.readOnly = true
 		else if (args[i] === '--no-parity') options.redundancy = false
@@ -165,18 +322,16 @@ function run([file, ...args]) {
 		else throw new Error('unknown option ' + args[i])
 	}
 	if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('port must be an integer from 0 to 65535')
-	const db = TapeDB.open(file, options)
-	const server = makeServer(db)
+	if (options.create && !file) throw new Error('--create needs a tape path')
+	const db = file ? TapeDB.open(file, options) : null
+	const server = makeServer(db, { library, readOnly: options.readOnly })
 	server.once('error', error => {
 		console.error(error.message)
-		db.close()
+		db?.close()
 		process.exitCode = 1
 	})
 	server.listen(port, '127.0.0.1', () => console.log(`http://127.0.0.1:${server.address().port}/`))
-	const close = () => server.close(() => {
-		if (db.pending.size) console.error(`Discarding ${db.pending.size} unflushed writes`)
-		db.close()
-	})
+	const close = () => server.close()
 	process.once('SIGINT', close)
 	process.once('SIGTERM', close)
 }
