@@ -5,6 +5,7 @@ const { createInterface } = require('node:readline')
 const { Readable } = require('node:stream')
 const { pipeline } = require('node:stream/promises')
 const { TapeDB } = require('./tape-db')
+const { TapeStore } = require('./tape-store')
 
 const help = `Usage: node tape-db-cli.js <tape> <command> [arguments]
 
@@ -34,12 +35,23 @@ aggregate [OPTIONS_JSON] Count or group records
 put ID JSON             Stage insert or replacement
 patch ID JSON           Stage a top-level merge
 push JSON               Stage insertion with a generated ID
-delete ID               Stage deletion
+save ID JSON            Save one record immediately
+delete ID               Delete one record immediately
+stage-delete ID         Stage deletion
+staged                  Show staged writes
+unstage ID              Remove a staged change in this collection
 index FIELD             Build a session equality index
 status                  Show tape and staged counts
 files [DIRECTORY]       List committed archive entries
+upload PATH_ARRAY_JSON  Upload ["archive path","local file"]
+download PATH_ARRAY_JSON Download ["archive path","new local file"]
+delete-file PATH        Delete a committed file
+move PATH_ARRAY_JSON    Move ["old archive path","new archive path"]
+preview [braille|hex]   Display the first eight rows
 verify                  Check the committed tape
-compact                 Repack the committed tape and preserve a backup
+repair                  Repair damaged cells in known slots
+compact [MiB]           Verify and compact within a workspace budget
+settings [JSON|reset]   Inspect, queue, or cancel maintenance settings
 flush                   Commit staged writes
 discard                 Discard staged writes
 quit                    Leave the workspace once writes are resolved`
@@ -80,12 +92,33 @@ async function tui(db) {
 				case 'put': print(db.put(collection, requireArg(id, 'ID'), parse(document))); break
 				case 'patch': print(db.patch(collection, requireArg(id, 'ID'), parse(document))); break
 				case 'push': print(db.push(collection, parse(rest))); break
-				case 'delete': print(db.delete(collection, requireArg(id, 'ID'))); break
+				case 'save': print(db.saveDocument(collection, requireArg(id, 'ID'), parse(document))); break
+				case 'delete': print(db.deleteDocument(collection, requireArg(id, 'ID'))); break
+				case 'stage-delete': print(db.delete(collection, requireArg(id, 'ID'))); break
+				case 'staged': print(db.stagedChanges()); break
+				case 'unstage': print(db.unstage({ collection, id: requireArg(id, 'ID') })); break
 				case 'index': print(db.index(collection, requireArg(rest, 'field'))); break
 				case 'status': print(db.info()); break
 				case 'files': print(db.listFiles(rest)); break
+				case 'upload': {
+					const [path, local] = parse(rest)
+					print(db.storeFiles([{ path, data: fs.readFileSync(local) }]))
+					break
+				}
+				case 'download': {
+					const [path, local] = parse(rest)
+					const file = db.getFile(path)
+					if (!file) throw new Error('file not found')
+					fs.writeFileSync(local, file.data, { flag: 'wx' })
+					break
+				}
+				case 'delete-file': print(db.removeFile(rest)); break
+				case 'move': print(db.moveFile(...parse(rest))); break
+				case 'preview': process.stdout.write(TapeStore.preview(db.store.filePath, 8, rest || 'braille')); break
 				case 'verify': print(db.verify()); break
-				case 'compact': print(db.compact()); break
+				case 'repair': print(db.repair()); break
+				case 'compact': print(db.compact({ workspaceBytes: rest ? Number(rest) * 1024 ** 2 : undefined })); break
+				case 'settings': print(rest ? db.queueMaintenance(rest === 'reset' ? null : parse(rest)) : db.maintenance()); break
 				case 'flush': print(db.flush()); break
 				case 'discard': print(db.discard()); break
 				case 'quit':

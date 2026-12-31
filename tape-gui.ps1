@@ -96,7 +96,7 @@ try {
         $button.Add_Click({
             param($sender, $eventArgs)
             try { & $sender.Tag; Update-Status }
-            catch { [void][Windows.Forms.MessageBox]::Show($_.Exception.Message, 'TapeStore') }
+            catch { $statusLabel.Text = $_.Exception.Message }
         })
         $Bar.Controls.Add($button)
     }
@@ -129,6 +129,8 @@ try {
     $archiveActions = New-Bar $archiveLayout 0
     $archiveDetails = New-Bar $archiveLayout 1
     $directory = Add-Field $archiveDetails 'Virtual directory' '' 260
+    $archiveFiles = New-Bar $archiveLayout 3
+    $virtualPath = Add-Field $archiveFiles 'Archive file' '' 240
     $output = New-Object Windows.Forms.TextBox
     $output.Multiline = $true
     $output.ReadOnly = $true
@@ -161,15 +163,20 @@ try {
         $item = $matches.SelectedItem
         if ($null -ne $item) { $id.Text = $item.id; $editor.Text = $item.document | ConvertTo-Json -Depth 64 }
     })
-    Add-Button $writes 'Stage put' { [void](Invoke-TapeApi ('put?collection=' + (DocumentQuery)) 'Post' @{ document = ($editor.Text | ConvertFrom-Json) }) } -Mutates
-    Add-Button $writes 'Push new ID' { $id.Text = (Invoke-TapeApi ('push?collection=' + (CollectionQuery)) 'Post' @{ document = ($editor.Text | ConvertFrom-Json) }).id } -Mutates
-    Add-Button $writes 'Stage delete' { [void](Invoke-TapeApi ('delete?collection=' + (DocumentQuery)) 'Post') } -Mutates
-    Add-Button $writes 'Flush writes' { [void](Invoke-TapeApi 'flush' 'Post') } -Mutates
-    Add-Button $writes 'Discard staged' {
-        if ([Windows.Forms.MessageBox]::Show('Discard all staged changes?', 'TapeStore', 'YesNo') -eq 'Yes') {
-            [void](Invoke-TapeApi 'discard' 'Post')
-        }
+    Add-Button $writes 'Save record' {
+        $route = 'document?collection=' + (CollectionQuery)
+        if ($id.Text) { $route += '&id=' + [Uri]::EscapeDataString($id.Text) }
+        $id.Text = (Invoke-TapeApi $route 'Post' @{ document = ($editor.Text | ConvertFrom-Json) }).id
     } -Mutates
+    Add-Button $writes 'Delete record' {
+        [void](Invoke-TapeApi ('document?collection=' + (DocumentQuery)) 'Delete')
+        $id.Clear()
+        $editor.Text = '{}'
+    } -Mutates
+    Add-Button $writes 'Stage record' { [void](Invoke-TapeApi ('put?collection=' + (DocumentQuery)) 'Post' @{ document = ($editor.Text | ConvertFrom-Json) }) } -Mutates
+    Add-Button $writes 'Commit changes' { [void](Invoke-TapeApi 'flush' 'Post') } -Mutates
+    Add-Button $writes 'Discard staged' { [void](Invoke-TapeApi 'discard' 'Post') } -Mutates
+    Add-Button $selection 'Open Web workspace' { Start-Process $serverAddress }
 
     Add-Button $archiveActions 'Pack directory' {
         $pick = New-Object Windows.Forms.FolderBrowserDialog
@@ -188,24 +195,64 @@ try {
         $pick = New-Object Windows.Forms.FolderBrowserDialog
         try {
             if ($pick.ShowDialog() -ne 'OK') { return }
-            $output.Text = (& $nodePath $archiveCli extract $tapePath $pick.SelectedPath 2>&1 | Out-String)
+            $mounted = Invoke-TapeApi 'info'
+            if (-not $mounted.attached) { throw 'Open a tape first.' }
+            $mountedPath = Join-Path ([IO.Path]::GetDirectoryName($tapePath)) $mounted.libraryPath
+            $output.Text = (& $nodePath $archiveCli extract $mountedPath $pick.SelectedPath 2>&1 | Out-String)
             if ($LASTEXITCODE -ne 0) { throw $output.Text }
         } finally { $pick.Dispose() }
     }
     Add-Button $archiveActions 'Preview Braille' { $output.Text = (Invoke-TapeApi 'preview').rows }
+    Add-Button $archiveActions 'Preview hex' { $output.Text = (Invoke-TapeApi 'preview?format=hex').rows }
     Add-Button $archiveActions 'Verify tape' { $output.Text = Invoke-TapeApi 'verify' 'Post' | ConvertTo-Json -Depth 12 }
-    Add-Button $archiveActions 'Compact tape' {
-        if ([Windows.Forms.MessageBox]::Show('Compact the tape and keep a backup?', 'TapeStore', 'YesNo') -eq 'Yes') {
-            $output.Text = Invoke-TapeApi 'compact' 'Post' | ConvertTo-Json -Depth 12
-        }
-    } -Mutates
+    Add-Button $archiveActions 'Repair cells' { $output.Text = Invoke-TapeApi 'repair' 'Post' | ConvertTo-Json -Depth 12 } -Mutates
+    Add-Button $archiveActions 'Compact tape' { $output.Text = Invoke-TapeApi 'compact' 'Post' | ConvertTo-Json -Depth 12 } -Mutates
     Add-Button $archiveDetails 'List files' { $output.Text = Invoke-TapeApi ('files?directory=' + [Uri]::EscapeDataString($directory.Text)) | ConvertTo-Json -Depth 12 }
+    Add-Button $archiveFiles 'Upload file' {
+        $pick = New-Object Windows.Forms.OpenFileDialog
+        try {
+            if ($pick.ShowDialog() -ne 'OK') { return }
+            if (-not $virtualPath.Text) { $virtualPath.Text = [IO.Path]::GetFileName($pick.FileName) }
+            $route = 'api/file?path=' + [Uri]::EscapeDataString($virtualPath.Text)
+            $result = Invoke-RestMethod -Uri ($serverAddress + $route) -Method Put -Headers @{ 'X-TapeStore-Request' = 'local' } -InFile $pick.FileName -ContentType 'application/octet-stream'
+            $output.Text = $result | ConvertTo-Json -Depth 12
+        } finally { $pick.Dispose() }
+    } -Mutates
+    Add-Button $archiveFiles 'Download file' {
+        if (-not $virtualPath.Text) { throw 'Enter an archive file path.' }
+        $pick = New-Object Windows.Forms.SaveFileDialog
+        $stream = $null
+        $source = $null
+        try {
+            $pick.FileName = [IO.Path]::GetFileName($virtualPath.Text)
+            $pick.OverwritePrompt = $false
+            if ($pick.ShowDialog() -ne 'OK') { return }
+            $route = 'api/file?path=' + [Uri]::EscapeDataString($virtualPath.Text)
+            $response = [Net.WebRequest]::Create($serverAddress + $route).GetResponse()
+            try {
+                $source = $response.GetResponseStream()
+                $stream = [IO.File]::Open($pick.FileName, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+                $source.CopyTo($stream)
+                $output.Text = 'Downloaded ' + $virtualPath.Text
+            } finally { $response.Dispose() }
+        } finally {
+            if ($null -ne $stream) { $stream.Dispose() }
+            if ($null -ne $source) { $source.Dispose() }
+            $pick.Dispose()
+        }
+    }
+    Add-Button $archiveFiles 'Delete file' {
+        $output.Text = Invoke-TapeApi ('file?path=' + [Uri]::EscapeDataString($virtualPath.Text)) 'Delete' | ConvertTo-Json -Depth 12
+    } -Mutates
 
     $form.Add_FormClosing({
         param($sender, $eventArgs)
         try {
             $info = Invoke-TapeApi 'info'
-            if ($info.staged -and [Windows.Forms.MessageBox]::Show('Discard staged writes and close?', 'TapeStore', 'YesNo') -ne 'Yes') { $eventArgs.Cancel = $true }
+            if ($info.staged -and $eventArgs.CloseReason -eq 'UserClosing') {
+                $statusLabel.Text = 'Commit or discard staged changes before closing.'
+                $eventArgs.Cancel = $true
+            }
         } catch { $null = $_ }
     })
     Update-Status

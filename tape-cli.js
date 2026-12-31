@@ -22,8 +22,9 @@ const HELP = `Usage: node tape-cli.js <command> <tape> [arguments]
   repair <tape>                          Restore damaged cells in known physical slots
   compact <tape> [workspace-MiB]         Audit and compact a bounded tape suffix
   settings <tape> [json|reset]           Inspect, queue or cancel compaction settings
-  migrate-utf16le <tape> <new-tape>       Verify and convert a healthy legacy tape
-  preview <tape> [rows]                  Print the first Braille rows
+  migrate-binary <tape> <new-tape>        Verify a legacy tape and make a binary copy
+  migrate-utf16le <tape> <new-tape>       Convert legacy UTF-8 to UTF-16LE
+  preview <tape> [rows] [braille|hex]    Display the stored row values
 
 Parity is on by default. --no-parity keeps integrity checks and omits payload
 recovery. Verification exits with status 2 when data cannot be read.`
@@ -46,12 +47,17 @@ async function run([command, file, ...args]) {
 	}
 	if (command === 'preview') {
 		const count = Number(args[0] ?? 6)
-		process.stdout.write(TapeStore.preview(file, count))
+		process.stdout.write(TapeStore.preview(file, count, args[1]))
 		return
 	}
 	if (command === 'migrate-utf16le') {
 		requireArgs(args, 1)
 		json(TapeStore.migrateLegacy(file, args[0]))
+		return
+	}
+	if (command === 'migrate-binary') {
+		requireArgs(args, 1)
+		json(TapeStore.migrateBinary(file, args[0]))
 		return
 	}
 	const readOnly = ['ls', 'stat', 'get', 'info', 'extract', 'verify'].includes(command) || command === 'settings' && !args.length
