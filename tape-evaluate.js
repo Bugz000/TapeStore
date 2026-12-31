@@ -12,7 +12,7 @@ const sampleCount = 2000
 const maxBytes = 52_000_000
 const started = performance.now()
 const block = 4096
-const rowBytes = 258
+const rowBytes = 128
 fs.mkdirSync(out, { recursive: true })
 
 const rounded = value => Number(value.toFixed(3))
@@ -202,7 +202,10 @@ function rawWrite(records, flush) {
 
 function geometry(file) {
 	const data = fs.readFileSync(file)
-	if (data.length % rowBytes || !data.toString('utf16le').split('\n').slice(0, -1).every(row => /^[\u2800-\u28ff]{128}$/.test(row))) throw new Error('invalid 128-glyph geometry')
+	if (!data.length || data.length % rowBytes) throw new Error('invalid 128-byte geometry')
+	for (let offset = 0; offset < data.length; offset += rowBytes) {
+		if (!TapeStore._parseRowMeta(data.subarray(offset, offset + rowBytes))) throw new Error('invalid row metadata at byte ' + offset)
+	}
 	return data
 }
 function checkRecovery(file, records) {
@@ -218,9 +221,9 @@ function checkRecovery(file, records) {
 	for (const [kind, recoverable, change] of [
 		['one_data_cell', true, bytes => { bytes[target[0].offset] ^= 1; return bytes }],
 		['sixteen_data_cells', true, bytes => { for (const row of target) bytes[row.offset] ^= 1; return bytes }],
-		['seventeen_data_cells', false, bytes => { for (const row of target) bytes[row.offset] ^= 1; bytes[target[0].offset + 64] ^= 1; return bytes }],
-		['bad_parity', true, bytes => { bytes[target[0].offset + 128] ^= 1; return bytes }],
-		['bad_metadata', true, bytes => { bytes[target[0].offset + 192] ^= 1; return bytes }],
+		['seventeen_data_cells', false, bytes => { for (const row of target) bytes[row.offset] ^= 1; bytes[target[0].offset + 32] ^= 1; return bytes }],
+		['bad_parity', true, bytes => { bytes[target[0].offset + 64] ^= 1; return bytes }],
+		['bad_metadata', true, bytes => { bytes[target[0].offset + 96] ^= 1; return bytes }],
 		['deleted_row', true, bytes => Buffer.concat([bytes.subarray(0, target[0].offset), bytes.subarray(target[0].offset + rowBytes)])],
 		['deleted_32_consecutive_rows', true, bytes => Buffer.concat([bytes.subarray(0, rowBytes), bytes.subarray(33 * rowBytes)])]
 	]) {
@@ -279,7 +282,7 @@ function checkPageRecovery(file, records, redundancy = true) {
 	original.close(false)
 	for (let offset = 0; offset < data.length; offset += rowBytes) {
 		const meta = TapeStore._parseRowMeta(data.subarray(offset, offset + rowBytes))
-		if (meta.group === group && meta.rowPosition === stripe) { data[offset + (within % rowDataBytes) * 2] ^= 1; break }
+		if (meta.group === group && meta.rowPosition === stripe) { data[offset + within % rowDataBytes] ^= 1; break }
 	}
 	const damaged = reset(redundancy ? 'page-recovery.tape' : 'page-no-parity.tape')
 	fs.writeFileSync(damaged, data)
@@ -309,7 +312,7 @@ function checkIndexSalvage() {
 	for (let offset = 0; offset < data.length; offset += rowBytes) {
 		if (TapeStore._parseRowMeta(data.subarray(offset, offset + rowBytes)).group !== last) continue
 		data[offset] ^= 1
-		if (!damaged++) data[offset + 64] ^= 1
+		if (!damaged++) data[offset + 32] ^= 1
 	}
 	fs.writeFileSync(file, data)
 	let failed = false
@@ -454,7 +457,18 @@ const percent = value => (value > 0 ? '+' : '') + value.toFixed(1) + '%'
 const cells = row => [row.workload, row.mode, row.files, row.im, row.files_per_s.toLocaleString('en-US'),
 	row.allocated_4k_bytes.toLocaleString('en-US'), percent(row.read_gain_pct), percent(row.space_saved_pct), row.seek_p95_ms.toFixed(3), row.all_seeks_ms.toFixed(1),
 	row.write_ms.toFixed(1), row.write_flushed_ms.toFixed(1)]
+const nativeResults = path.join(__dirname, 'benchstats', 'native-binary.tsv')
+const nativeSummary = fs.existsSync(nativeResults) ? [
+	'RAW FILE PERFORMANCE AND PROTECTED TAPES — 2,000 ORIGINAL FILES FROM dataset/',
+	'Read times include opening the tape. Raw writes are buffered. Tape writes include the final flush.',
+	box(['Mode', 'IM', '4 KiB alloc.', 'Random pass ms', 'Random files/s', 'Write ms'],
+		fs.readFileSync(nativeResults, 'utf8').trim().split(/\r?\n/).slice(1).map(line => {
+			const [mode, , allocation, , random, rate, write, , score] = line.split('\t')
+			return [mode, score, Number(allocation).toLocaleString('en-US'), random, Number(rate).toLocaleString('en-US'), write]
+		})), ''
+] : []
 const summaryText = [
+	...nativeSummary,
 	'RAW FILE PERFORMANCE — INDIVIDUAL FILES ON DISK (NoSQL-style baseline)',
 	'Each workload contains 2,000 files. The raw rows are the IM+0 baseline.',
 	'dataset-1 / dataset-2 / dataset-3: three disjoint sets of original files up to 4 KiB from dataset/.',

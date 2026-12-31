@@ -13,6 +13,9 @@ fs.mkdirSync(out, { recursive: true })
 const legacyFile = path.join(out, 'store-677cd55.js')
 fs.writeFileSync(legacyFile, execFileSync('git', ['show', '677cd55:tape-store.js'], { cwd: __dirname }))
 const LegacyTapeStore = require(legacyFile).TapeStore
+const utf16File = path.join(out, 'store-074148e.js')
+fs.writeFileSync(utf16File, execFileSync('git', ['show', '074148e:tape-store.js'], { cwd: __dirname }))
+const UTF16TapeStore = require(utf16File).TapeStore
 const comparePaths = (a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0
 
 function timed(action) {
@@ -76,16 +79,16 @@ const modes = [
 	{ name: 'directory-utf8-no-columns', options: { jsonColumnPages: false } },
 	{ name: 'compact-utf8', options: {} },
 	{ name: 'directory-utf8-48', options: { pageRecords: 48 } },
-	{ name: 'compact-utf16le', options: { compressionLevel: 4 }, canonical: true },
-	{ name: 'default-utf16le', options: {}, canonical: true }
+	{ name: 'compact-utf16le', options: { compressionLevel: 4 }, engine: UTF16TapeStore },
+	{ name: 'default-utf16le', options: {}, engine: UTF16TapeStore },
+	{ name: 'default-binary', options: {}, engine: TapeStore }
 ]
 
-function bench(workload, records, { name, options, canonical }, redundancy) {
+function bench(workload, records, { name, options, engine = LegacyTapeStore }, redundancy) {
 	const suffix = redundancy ? 'parity' : 'checksums'
 	const target = path.join(out, `${workload}-${name}-${suffix}.tape`)
 	fs.rmSync(target, { force: true })
-	const Engine = canonical ? TapeStore : LegacyTapeStore
-	const pack = timed(() => Engine.bulkLoad(target, records, { ...options, redundancy, maxTapeBytes: 52_000_000 }))
+	const pack = timed(() => engine.bulkLoad(target, records, { ...options, redundancy, maxTapeBytes: 52_000_000 }))
 	const open = timed(() => TapeStore.open(target, { readOnly: true }))
 	const store = open.result
 	try {
@@ -134,9 +137,9 @@ for (const [workload, records] of input) {
 		}
 	}
 }
-const checked = path.join(out, 'audit-shaped-default-utf16le-parity.tape')
-const damaged = path.join(out, 'audit-shaped-utf16le-missing-row.tape')
-fs.writeFileSync(damaged, fs.readFileSync(checked).subarray(258))
+const checked = path.join(out, 'audit-shaped-default-binary-parity.tape')
+const damaged = path.join(out, 'audit-shaped-binary-missing-row.tape')
+fs.writeFileSync(damaged, fs.readFileSync(checked).subarray(128))
 const recovery = TapeStore.open(damaged, { readOnly: true, prefetchPages: false })
 let damageResult
 try {

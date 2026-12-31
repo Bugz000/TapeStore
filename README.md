@@ -1,8 +1,39 @@
 # TapeStore
 
-TapeStore is a local JSON document store and file archive in a single Braille tape. The storage engine is self-contained in `tape-store.js`. The document API, Web UI, Windows GUI, terminal workspace, and command-line tools use the same tape. Run them with Node.js 22 or later. There are no npm dependencies.
+## Getting started
 
-## Start here
+TapeStore keeps thousands of small files and JSON records in one compact, searchable archive. You can still browse folders, open one file by its original name, edit records, or extract the entire tree. Tapes include recovery data by default, so the reader can reconstruct damaged bytes within the parity budget.
+
+Use TapeStore for local document collections, backups of directories full of small files, and archives you expect to inspect repeatedly. Shared content is stored once where deduplication applies. One tape also avoids the overhead of opening thousands of files and allocating a separate disk block to each one.
+
+**Start with Node.js 22 or later.** TapeStore uses no npm dependencies.
+
+```sh
+node tape-web.js records.tape --create
+```
+
+Open the printed address, usually [http://127.0.0.1:8787/](http://127.0.0.1:8787/). To open an existing tape, omit `--create`. To start in the tape picker, use `node tape-web.js --library ./archives`.
+
+- **Tables** lets you find, save, merge, and delete JSON records or transfer them as NDJSON. Use **Batch edits** to review a set of changes before committing.
+- **Files** lets you upload folders, browse or search their contents, preview files, download, move, and delete them. Open a supported SQLite file to work with its tables and rows.
+- **Tape map** highlights the stored bytes for the file or folder you hover over. Green shows the selected data, violet shows shared bytes, and pink shows the parity that can repair those same groups. Switch between **Braille** and **Hex** to inspect the same bytes. Clicking a file keeps its map in view.
+- **Maintenance** verifies, repairs, and compacts a tape. Archive settings control future maintenance. **Documentation → Anatomy of a tape** lets you build, damage, and recover a demo in the browser.
+
+### How it performed on 2,000 real files
+
+The protected binary tape used **82% less modeled disk space** than the loose files. It completed a shuffled lookup pass **2.9× as fast**, including opening the tape, and wrote the complete archive in **0.99 s** versus **1.41 s** for buffered loose-file writes. Switching from legacy UTF-16LE Braille to native binary cut the same protected tape’s size by **50.4%**, with identical stored records, checksums, and recovery data.
+
+| Same 2,000 files | Modeled disk space | Random pass, including open | Random files/s | IM |
+| --- | ---: | ---: | ---: | ---: |
+| **Raw files** | 8.19 MB | 359.8 ms | 5,559 | IM+0 |
+| Legacy Braille tape with parity | 3.02 MB | 135.0 ms | 14,810 | IM+176 |
+| **Native binary tape with parity** | **1.50 MB** | **123.0 ms** | **16,260** | **IM+300** |
+
+The loose files contained 5.08 MB before 4 KiB allocation rounding. These are medians from five local passes using the OS file cache. Results vary with workload and hardware. [Full measurement TSV](benchstats/native-binary.tsv).
+
+## Technical reference
+
+### Tools and entry points
 
 | Use | Command |
 | --- | --- |
@@ -12,13 +43,15 @@ TapeStore is a local JSON document store and file archive in a single Braille ta
 | Scripted JSON operations | `node tape-db-cli.js records.tape --help` |
 | Pack, extract, verify, or repair files | `node tape-cli.js --help` |
 | Embedded document store | `const { TapeDB } = require('./tape-db')` |
-| Embedded archive engine | `const { TapeStore } = require('./tape-store')` |
+| Self-contained archive engine | `const { TapeStore } = require('./tape-store')` |
 
-The browser workspace prints its address, normally `http://127.0.0.1:8787/`. Open it yourself. Add `--port 0` for a free port, or `--read-only` to browse an existing tape without writes. The Windows GUI starts its own local backend and closes it when you close the window. Use one writer for a tape at a time. Direct CLI writes against an already open workspace can leave that workspace with a stale index until reopened. If a parity-protected tape is damaged while open, Compact reloads the physical rows and confirms the segment indexes still match before writing.
+Add `--port 0` for a free port or `--read-only` to browse without writes. Use one writer per tape. Reopen independent readers after external writes. If a parity-protected tape is damaged while open, maintenance reloads the physical rows and confirms the segment indexes still match before writing.
 
-## Benchmark summary
+### Benchmark summary
 
-The current [benchmark matrix](benchstats/index.html) compares UTF-16LE modes, the prior UTF-8 writer, raw files, and whole-stream gzip and Brotli. It includes a [paired quality 4 and 6 TSV](benchstats/brotli-quality.tsv) with medians from three runs per quality. Run `node tape-bench-matrix.js --large` to include 100,000-record runs. Use `--quick` for a six-mode sweep. The older 2,000-file measurements below provide the raw-file historical baseline.
+Run `node tape-native-benchmark.js <legacy-braille-tape> <dataset-directory> <binary-output>` against the same 2,000-file source. The harness checks each original file against both tapes and records median sorted and shuffled indexed read times, including opening the tape. The read comparison uses the same logical rows in both carriers. The three write trials repack the same inputs with the same writer and Brotli quality for both tape carriers. Tape packing flushes the packed output. The raw control uses buffered writes. Full verification took 153.7 ms for the native binary tape and 195.3 ms for the Braille tape in this run.
+
+The historical [benchmark matrix](benchstats/index.html) compares UTF-16LE modes, the prior UTF-8 writer, raw files, and whole-stream gzip and Brotli. It includes a [paired quality 4 and 6 TSV](benchstats/brotli-quality.tsv) with medians from three runs per quality. `node tape-bench-matrix.js --quick` runs a limited mode sweep. The older 2,000-file measurements below provide write metrics and additional file workloads.
 
 On the real 2,000-file slice, raising Brotli quality from 4 to 6 reduced the protected 24-record-page tape from 3.24 MB to 3.02 MB. Median pack time rose from 623 ms to 952 ms. The first random pass, including open, moved from 134 ms to 129 ms. On the four-batch append workload, write time went from 1.18 s to 1.23 s and maintenance went from 3.48 s to 6.38 s in one comparison per quality.
 
@@ -39,7 +72,7 @@ Across all 84 benchmark cases, including the uncompressed controls, sequential r
 
 The figures describe the tested file workloads on one machine. Raw allocation assumes 4 KiB blocks. The results do not measure SQL, HTTP, NDJSON, or Parquet workloads. See the [box-drawn summary](tsv_summarised.tsv) and [detailed TSV](evaluation.tsv). The `IM` score is `100 × (sqrt(read throughput ratio × storage efficiency ratio) − 1)`, rounded to the nearest integer. Run `node tape-evaluate.js` to regenerate the 2,000-file comparisons, damage checks, and local Braille samples under `bench/v9-2000/`.
 
-### Density audit
+#### Density audit
 
 The supplied ZPAQ audit reported a 171.65 MB protected V9 tape, a 31.48 MB ZPAQ mode 1 archive, and a 23.37 MB ZPAQ mode 3 archive for 100,000 distinct small JSON files. The protected tape extracted that workload in 7.99 s versus 9.88 s and 56.79 s for the two ZPAQ modes. The audit added no external parity to ZPAQ and did not test its damage recovery. Its tape run found zero duplicate blocks, so duplicate references cannot explain the gap. The protected tape used approximately 28.5 MB for its packed logical stream and the remaining expansion came from the Braille row encoding, row metadata, and parity.
 
@@ -54,7 +87,7 @@ The JSON column layout was selected on all 84 default audit pages. The filename 
 
 Scaling the quality 6 UTF-16LE audit tape linearly to 100,000 records gives about 88 MB, or 2.8× the supplied ZPAQ mode 1 size and 3.8× the mode 3 size. That estimate assumes the first 2,000 records are representative. It includes parity and is a size projection only.
 
-## Use TapeStore as a document database
+### Document database
 
 A collection contains JSON objects addressed by string ID. Use `put` for a known ID and `push` for a generated ID. `patch` merges top-level fields. Reads within the current session see staged changes. `flush` commits the staged changes together and syncs the append to disk. A successful stage is not a durable write. `discard` drops staged work. The archive uses record paths under the reserved `@tapedb/` directory for documents, so archive applications can coexist with JSON collections on the same tape.
 
@@ -102,7 +135,7 @@ Collection names are 1–64 letters, digits, dots, underscores, or hyphens, star
 
 TapeDB covers local keyed records, field queries, grouped statistics, staged updates, and import and export. It has no SQL parser, foreign keys, join planner, shared-server transactions, or native Parquet reader and writer. NDJSON is the interchange format for migrating tabular or document data. Flushing syncs the append, subject to the host filesystem. A process interruption during the final append copy can leave an incomplete segment.
 
-### Command line and TUI
+#### Command line and TUI
 
 ```text
 node tape-db-cli.js records.tape init
@@ -114,31 +147,41 @@ node tape-db-cli.js records.tape export notes
 node tape-db-cli.js records.tape tui
 ```
 
-One-shot `put`, `push`, `patch`, `delete`, and `batch` commands flush on success. Use `-` in place of a file to read standard input. `get` exits with status 2 for an absent document. In the TUI, use `use notes`, `put first {"title":"A note"}`, `find {"where":{"title":"A note"}}`, then `flush`. Type `help` for commands including `aggregate`, `index`, `files`, `verify`, and `compact`. The TUI accepts IDs without spaces for commands that take a bare ID. The Node and HTTP APIs support IDs with spaces.
+One-shot `put`, `push`, `patch`, `delete`, and `batch` commands flush on success. Use `-` in place of a file to read standard input. `get` exits with status 2 for an absent document. In the TUI, `save first {"title":"A note"}` and `delete first` commit immediately. Use `put`, `patch`, `push`, or `stage-delete` with `staged`, `unstage`, and `flush` for batches. Type `help` for file upload and download, rename, settings, verification, repair, compaction, and `preview hex`. TUI commands that take a bare ID accept IDs without spaces. The Node and HTTP APIs support IDs with spaces.
 
-### Browser UI and Windows GUI
+#### Browser UI and Windows GUI
 
-In the browser, open a collection by name, enter an ID for lookup, or run a JSON filter. Click a search result to edit it. Use **Stage put**, **Push new ID**, **Stage patch**, or **Stage delete**, then **Flush writes**. The browser can import and export NDJSON, build an equality index for the server session, aggregate fields, browse and download files, upload files or browser-selected folder contents, preview the Braille rows, verify, and compact. Browser folder uploads preserve relative file paths. Use directory packing to keep empty directories and archive a complete tree.
+In the browser, **Save record**, **Merge fields**, **Delete record**, and file uploads commit the selected change immediately. Unrelated staged records stay staged. For a native table, use the JSON filter, ID prefix, sort, aggregation, and session equality index controls. Browser folder uploads preserve relative paths. Use directory packing for empty directories and complete directory extraction.
 
-The Windows GUI provides collection lookup, filtering, editing, staging, and flushing in the Documents tab. The Archive and maintenance tab packs a selected directory into a new tape, extracts the currently committed tape, lists files, previews Braille rows, verifies, and compacts. The native script needs Windows PowerShell with WinForms. Use the browser workspace on other systems.
+The Windows GUI provides lookup, filtering, direct editing and deletion, and staged writes. Its archive tab packs and extracts directories, uploads and downloads files, deletes files, previews Braille or hex, verifies, repairs, and compacts. It runs its own local backend and can open the full Web workspace on that same backend. The native script requires Windows PowerShell with WinForms.
 
-### Local JSON HTTP API
+The SQLite browser supports self-contained SQLite files up to 32 MiB on Node builds that include `node:sqlite`. It reads tables and views and edits rows in ordinary tables with a row ID or usable primary key. Checkpoint SQLite WAL data before archiving. Other database files can be downloaded. Use NDJSON import to edit their exported records as native TapeStore tables.
 
-The server listens on loopback and is meant for one local user. It has no authentication or tenant isolation. API `POST` requests require `X-TapeStore-Request: local`; JSON requests also use `Content-Type: application/json`. The browser sets these headers automatically.
+#### Local JSON HTTP API
+
+The server listens on loopback for one local user. Write requests under `/api/` require `X-TapeStore-Request: local`. JSON requests use `Content-Type: application/json`. The browser sets these headers automatically.
 
 | Method and route | Inputs and result |
 | --- | --- |
 | `GET /api/info`, `/api/collections` | Status and collection names. |
+| `GET /api/tapes`; `POST /api/tape/open`, `/create`, `/eject` | List a local library directory and switch tapes. Open and create take `{"path":"sub/records.tape"}`. |
 | `GET /api/document` | Query parameters `collection` and `id`. Returns `{id, document}` or 404. |
+| `POST`, `PATCH`, `DELETE /api/document` | Save, merge, or delete one record and commit immediately. |
 | `POST /api/put`, `/api/push`, `/api/patch`, `/api/delete` | Query `collection`, and `id` except for push. Bodies use `document` for put/push and `changes` for patch. |
 | `POST /api/batch`, `/api/transact` | Query `collection`, body `{operations: [...]}`. `batch` stages and `transact` flushes. |
 | `POST /api/get-many`, `/api/find`, `/api/aggregate`, `/api/index` | Query `collection`. Bodies use `ids`, the find/aggregate options, or `field`. |
 | `POST /api/flush`, `/api/discard`, `/api/verify`, `/api/repair` | No body. Verification reads committed data. |
+| `GET /api/staged`, `POST /api/unstage` | Review staged work or remove one staged key. |
 | `GET /api/maintenance` | Applied settings, desired settings and a suffix plan. Optional query parameter `workspace` is in bytes. |
 | `POST /api/maintenance-settings`, `/api/compact` | Queue a settings object or cancel with JSON `null`. Compact takes optional `{ "workspaceBytes": 67108864 }`. |
 | `GET /api/export`, `POST /api/import` | Query `collection`. Export streams NDJSON. Import takes a raw NDJSON body of up to 32 MiB. |
 | `GET /api/files`, `GET /api/file`, `POST /api/file`, `POST /api/remove-file` | Browse with `directory` and optional `after`. For file operations use `path`. Upload takes a raw body up to 12 MiB and stages it. |
-| `GET /api/preview` | The first eight Braille rows. |
+| `GET /api/search-files`, `/api/file-preview`, `/api/file-inline` | Search files or inspect a file at `path`. Inline playback is available for recognized passive media formats. |
+| `POST /api/upload`, `/api/move-file`; `DELETE /api/file` | Commit uploads, moves, or deletions. Upload uses multipart parts `paths` (JSON array) and matching `files`. |
+| `PUT /api/file` | Commit a raw-byte upload at `path` immediately. |
+| `GET`, `POST`, `DELETE /api/sqlite` | List SQLite tables and page or edit rows. The browser docs give the key, revision, and value formats. |
+| `GET /api/preview` | First 1–200 rows, using `format=braille` or `format=hex`. |
+| `GET /api/tape-map` | Paged row bytes plus annotated column spans. Optional `path` selects a file, with `directory=true` for a folder. |
 
 For example in PowerShell, with the server running:
 
@@ -150,7 +193,7 @@ Invoke-RestMethod "$api/flush" -Method Post -Headers $headers
 Invoke-RestMethod "$api/document?collection=notes&id=first"
 ```
 
-### PostgREST-style clients
+#### PostgREST-style clients
 
 Point a local HTTP client at `http://127.0.0.1:8787/rest/v1`. Each collection is a resource. The adapter supports GET and HEAD, inserts with POST, and PATCH or DELETE for a single `id=eq.<id>`. Writes commit before success is returned. Resolve staged workspace writes before using this endpoint. It accepts `select`, a single field `order`, `limit`, `offset`, and item `Range` headers. Filters include `eq`, `neq`, `lt`, `lte`, `gt`, `gte`, `is.null`, `is.true`, `is.false`, and `like.prefix*`. Numeric and Boolean literals are parsed as JSON scalars. Quote a literal to force a string. IDs can be supplied or generated. Upsert preferences work on `id`, and `Prefer: count=exact` returns counts in `Content-Range`.
 
@@ -164,7 +207,7 @@ Invoke-RestMethod "$rest/notes?id=eq.first" -Method Patch -Headers $headers -Con
 
 This is a subset of the [PostgREST table API](https://docs.postgrest.org/en/stable/references/api/tables_views.html), [pagination](https://docs.postgrest.org/en/stable/references/api/pagination_count.html), and [preferences](https://docs.postgrest.org/en/stable/references/api/preferences.html). It has no PostgreSQL schema, roles, JWT enforcement, RPC, joins, embedded resources, or unrestricted bulk update and delete. It preserves the localhost and same-origin restrictions. Check your client against the listed routes before migrating.
 
-## Archive full directories
+### Archive full directories
 
 ```text
 node tape-cli.js pack notes.tape ./notes
@@ -177,36 +220,47 @@ node tape-cli.js append notes.tape ./one.txt ./two.bin
 node tape-cli.js mv notes.tape one.txt project/one.txt
 node tape-cli.js rm notes.tape two.bin
 node tape-cli.js extract notes.tape ./restored-notes
-node tape-cli.js preview notes.tape 3
+node tape-cli.js preview notes.tape 3 braille
+node tape-cli.js preview notes.tape 3 hex
 node tape-cli.js verify notes.tape
 node tape-cli.js rebuild-index notes.tape
 node tape-cli.js repair notes.tape
 node tape-cli.js compact notes.tape 64
 node tape-cli.js settings notes.tape '{"compressionMethod":"brotli","pageRecords":48}'
-node tape-cli.js migrate-utf16le legacy.tape converted.tape
+node tape-cli.js migrate-binary legacy.tape converted.bin
 ```
 
 Packing reads the source tree and records file bytes, relative paths and empty directories. It skips symbolic links and special files. Extract to a fresh destination to restore committed files and empty directories. Extraction defaults to exclusive file creation. Use `get` for stdout and `extract` for restoring binary files. `append` writes files under their basenames. `put` accepts an explicit virtual path. Documents stored through TapeDB use reserved encoded paths in a full archive extraction. Use NDJSON export for readable document interchange.
 
-## Tape format and recovery
+### Tape format and recovery
 
-New V9 tapes use BOM-free UTF-16LE. Every physical line contains exactly 128 Braille characters and one LF, including the first and last lines. The protected data stream contains records and its index inside ordinary rows. Rows repeat the information needed to locate the index, and logical groups are rotated to keep the index inside the row stream. Legacy UTF-8 tapes remain readable and use UTF-8 for subsequent appends.
+New V9 tapes are a contiguous stream of 128-byte binary rows. There is no file header, trailer, BOM, or row delimiter. Records and the index occupy the same row format. Repeated row metadata locates the index, and each segment's logical groups are rotated and interleaved. UTF-8 and UTF-16LE Braille tapes remain readable, repairable, and appendable in their original format.
+
+| Column, inclusive | Protected rows | Checksum-only rows |
+| --- | --- | --- |
+| 0–31 | Data A | Data A |
+| 32–63 | Data B | Data B |
+| 64–95 | Reed–Solomon parity | Data C |
+| 96–111 | Version, stripe, segment, group, logical and index lengths | Same |
+| 112–127 | Three cell CRC32s and the metadata CRC32 | Same |
+
+A 16-row group occupies 2,048 physical bytes, carrying up to 1,024 logical bytes with parity or 1,536 with checksums alone. The binary reader can resynchronize through inserted or missing bytes using validated row metadata. The Braille renderer maps each byte to `U+2800 + byte`. Hex displays the same values as two digits per byte.
 
 Unicode six-dot and eight-dot Braille both use two bytes per glyph in UTF-16LE and three in UTF-8. Six-dot stores six bits per glyph, so it takes one-third more rows to carry the same bytes. Re-encoding the benchmark tape's full symbol stream grew the UTF-16LE file from 1.49 MB to 1.98 MB. ASCII Base64 used 0.99 MB and would need a viewer to render it as Braille. Run `node tape-carrier-benchmark.js` after the matrix to regenerate the [carrier-density TSV](benchstats/carrier-density.tsv). This experiment uses the original length for decoding and tests the symbol round trip and serialization size. See the [Unicode Braille chart](https://www.unicode.org/charts/PDF/U2800.pdf) and [Unicode encoding FAQ](https://www.unicode.org/faq/utf_bom.html).
 
-The raw binary experiment keeps all 128 payload, parity, and metadata bytes per row at fixed offsets. The 1,486,080-byte UTF-16LE sample became 737,280 bytes, a 50.39% reduction. On the real 2,000-file sample, the same conversion went from 3,021,696 to 1,499,136 bytes. The benchmark writes the complete binary stream and its first ten rows under `bench/carrier/` and reconstructs the original UTF-16LE tape byte for byte. These files are carrier experiments. TapeStore's standard reader opens the Braille representation.
+The raw binary experiment preserved all 128 bytes per row. The 1,486,080-byte UTF-16LE sample became 737,280 bytes, a 50.39% reduction. This carrier became the default on-disk representation. The benchmark writes the complete binary stream and ten-row display samples under `bench/carrier/`.
 
 The same benchmark renders those bytes as 2×4 Unicode octant blocks. Each byte maps to one block, with 128 blocks per row. Most octants cost four bytes in UTF-8 and UTF-16LE. The benchmark sample grew to 2,778,010 bytes in UTF-16LE and 2,780,199 bytes in UTF-8. Both encodings recovered the same raw bytes. The benchmark writes a ten-row UTF-8 octant sample alongside the binary files. A viewer can also draw the octants directly from those raw bytes. See the [Unicode octant chart](https://www.unicode.org/charts/PDF/Unicode-17.0/U170-1CC00.pdf).
 
 Each group protects 32 data cells with 16 Reed–Solomon cells. Up to 16 invalid cells in a group can be reconstructed when enough row metadata survives. The format interleaves neighboring groups to spread local damage. Row metadata and cells use CRC32. Record frames carry a 128-bit SHA-256 prefix and the index carries a full SHA-256 digest. `repair` audits the tape and patches only recoverable bytes in known physical slots. It reports physically deleted or displaced slots it cannot restore without moving data. `rebuild-index` is an explicit salvage rewrite. It reconstructs files, empty directories and deletion markers from frames and keeps the original as a backup.
 
-Parity is enabled by default. `node tape-cli.js pack notes.tape ./notes --no-parity` creates a tape that uses the third cell in each row for payload. It keeps checksums and the 128-glyph layout. Checksums detect damage and the reader reports an error when affected payload cannot be read. Use `{ redundancy: false }` to select this layout through the library. `migrate-utf16le` verifies a healthy legacy tape, streams its rows through a bounded buffer, verifies the new destination, and publishes it without modifying the source. Allow destination space for a complete UTF-16LE tape. TapeStore and its previews detect both encodings automatically. In an editor, select UTF-16LE explicitly if needed.
+Parity is enabled by default. Use `--no-parity` to create an archive with checksums alone, or `{ redundancy: false }` through the library. Use `migrate-binary` or `TapeStore.migrateBinary(source, destination)` for a healthy legacy tape. Migration streams through a bounded buffer, verifies both versions, and publishes the new path while preserving the source. The destination filesystem must support hard links for exclusive publication. `migrate-utf16le` remains available for converting UTF-8 Braille to UTF-16LE Braille.
 
-On a healthy tape, opening probes segment boundaries and loads their compressed indexes. Scans and verification use bounded read windows and seek directly within those windows. Appending writes a new segment and leaves prior tape bytes intact. It uses bounded 128-byte block references within the segment. A small protected UTF-16LE transaction consumes at least one 4,128-byte group. A process interruption during the final ordinary append copy can leave an incomplete segment. A segment's packed source is limited to just under 1 TiB. Its index and memory can impose lower limits.
+On a healthy tape, opening probes segment boundaries and loads their compressed indexes. Scans and verification use bounded read windows and seek directly within those windows. Appending writes a new segment and leaves prior tape bytes intact. It uses bounded 128-byte block references within the segment. A small protected binary transaction consumes at least one 2,048-byte group. A process interruption during the final ordinary append copy can leave an incomplete segment. A segment's packed source is limited to just under 1 TiB. Its index and memory can impose lower limits.
 
 New writes default to Brotli quality 6 for pages and standalone records. Set `compressionLevel: 4` for the previous quality. Small text records share pages of up to 24 records and 64 KiB before compression. Use `pageRecords: 48` to give the compressor more neighboring records at the cost of a larger page to decode on a cache miss. The full SHA-256 page digest covers the directory and original payloads. Standalone frames carry a record digest. The implicit index infers consecutive sequences, IDs equal to paths, shared prefixes, and adjacent frame and page offsets. It carries the same full index digest as the classic index. Reads use cell checks and Reed–Solomon recovery when rows are damaged. Binary files and groups that fail the page size or compression checks use standalone frames with bounded block deduplication. Set `pagePacking: false` to use standalone compression throughout, with optional shared dictionary training. `compressionMethod: 'none'` switches off compression, `dictionary: false` skips training, and `deduplicateBlocks: false` disables block references.
 
-### Deferred maintenance
+#### Deferred maintenance
 
 **Compact tape** audits committed rows, repairs recoverable cells and packs the eligible suffix. Within that suffix, it can deduplicate exact files across pages and append segments. A reference points directly to an immutable frame or page payload. The alias keeps its own path, ID, sequence and content type. A later deletion of the original path leaves the shared payload readable for surviving aliases. The optional similar-file mode stores an exact prefix or suffix from one canonical record with the changed bytes inline. On the shifted-binary fixture it cut a 1.84 MB tape to 136 KB. On the real sample it found zero useful deltas. Ordinary append stays on the local compression path.
 
@@ -214,6 +268,6 @@ The default workspace is 64 MiB, with an 8 MiB source suffix limit. The Web UI s
 
 Queued settings are tape records. The Web UI controls codec, level, page record limit, structural encodings, deduplication and parity. The Balanced preset uses Brotli quality 6. Previously saved maintenance settings remain authoritative until a new setting is queued. A partial suffix pass keeps whole-tape settings pending. A pass that would expand the selected region or exceed the workspace reports deferral. `node --test tape-maintenance.test.js` exercises actual process exits, journal corruption, tail reclamation, settings and legacy migration.
 
-This implementation can reclaim a bounded suffix. Interior free-space reuse, store-wide deduplication across retained regions and bounded-memory indexing for tens of terabytes still require a region catalog. Standalone index salvage remains a separate backup-producing rewrite. Ordinary maintenance operates within one physical Unicode encoding.
+This implementation can reclaim a bounded suffix. Interior free-space reuse, store-wide deduplication across retained regions and bounded-memory indexing for tens of terabytes still require a region catalog. Standalone index salvage remains a separate backup-producing rewrite. Ordinary maintenance preserves the tape’s physical encoding.
 
 Opening a single aligned segment up to 8 MiB can read it in one pass and prepare up to 192 indexed text pages, with an 8 MiB decoded-page budget. This trades some open time for faster subsequent random lookups. Larger tapes and multi-segment tapes load pages on demand and retain up to eight decoded pages per active segment. Set `prefetchPages: false` on `TapeStore.open()` to open without read-ahead or page preparation. Full verification reads the tape and checks parity independently of the lookup cache.

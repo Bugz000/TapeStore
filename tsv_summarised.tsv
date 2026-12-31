@@ -1,3 +1,13 @@
+RAW FILE PERFORMANCE AND PROTECTED TAPES — 2,000 ORIGINAL FILES FROM dataset/
+Read times include opening the tape. Raw writes are buffered. Tape writes include the final flush.
+┌──────────────────────────────┬────────┬──────────────┬────────────────┬────────────────┬──────────┐
+│ Mode                         │ IM     │ 4 KiB alloc. │ Random pass ms │ Random files/s │ Write ms │
+├──────────────────────────────┼────────┼──────────────┼────────────────┼────────────────┼──────────┤
+│ Raw files                    │ IM+0   │ 8,192,000    │ 359.8          │ 5,559          │ 1405.2   │
+│ UTF-16LE Braille with parity │ IM+176 │ 3,022,848    │ 135.0          │ 14,810         │ 1087.8   │
+│ Native binary with parity    │ IM+300 │ 1,499,136    │ 123.0          │ 16,260         │ 985.1    │
+└──────────────────────────────┴────────┴──────────────┴────────────────┴────────────────┴──────────┘
+
 RAW FILE PERFORMANCE — INDIVIDUAL FILES ON DISK (NoSQL-style baseline)
 Each workload contains 2,000 files. The raw rows are the IM+0 baseline.
 dataset-1 / dataset-2 / dataset-3: three disjoint sets of original files up to 4 KiB from dataset/.

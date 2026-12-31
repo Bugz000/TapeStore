@@ -59,12 +59,15 @@ function check(store, expected) {
 test('canonical geometry, exact physical accounting and preserved legacy migration', () => {
 	const { file, expected } = fixture('geometry', 2)
 	const bytes = fs.readFileSync(file)
-	const text = bytes.toString('utf16le')
+	assert.equal(bytes.length % 128, 0)
+	const text = TapeStore.preview(file, bytes.length / 128)
 	assert(text.trimEnd().split('\n').every(row => /^[\u2800-\u28ff]{128}$/.test(row)))
 	const legacy = path.join(scratch, 'legacy.tape')
 	const converted = path.join(scratch, 'converted.tape')
+	const utf16 = path.join(scratch, 'converted-utf16.tape')
 	fs.writeFileSync(legacy, text, 'utf8')
-	assert.equal(TapeStore.migrateLegacy(legacy, converted).tape_bytes, bytes.length)
+	assert.equal(TapeStore.migrateLegacy(legacy, utf16).tape_bytes, text.length * 2)
+	assert.equal(TapeStore.migrateBinary(utf16, converted).tape_bytes, bytes.length)
 	assert(fs.readFileSync(legacy).equals(Buffer.from(text)))
 	assert(fs.readFileSync(converted).equals(bytes))
 	const store = TapeStore.open(converted)
@@ -105,7 +108,7 @@ test('compaction repairs live damage, deduplicates different paths and survives 
 	try {
 		const changed = fs.readFileSync(file)
 		changed[store.segments[1].start] ^= 1
-		changed[store.segments[2].start + 258 + 192] ^= 1
+		changed[store.segments[2].start + 128 + 96] ^= 1
 		fs.writeFileSync(file, changed)
 		fs.utimesSync(file, new Date(), new Date(Date.now() + 2000))
 		const result = store.maintain()
@@ -127,8 +130,8 @@ for (const phase of ['stage', 'verified', 'seal', 'relocate', 'truncate']) test(
 	assert.equal(child.status, 93, child.stderr)
 	if (phase === 'relocate') {
 		const damaged = fs.readFileSync(file)
-		for (let offset = before.length; offset < damaged.length; offset += 258) {
-			const row = TapeStore._parseRowMeta(damaged.subarray(offset, offset + 258))
+		for (let offset = before.length; offset < damaged.length; offset += 128) {
+			const row = TapeStore._parseRowMeta(damaged.subarray(offset, offset + 128))
 			if (row?.journal) { damaged[offset] ^= 1; break }
 		}
 		fs.writeFileSync(file, damaged)
@@ -153,7 +156,7 @@ test('bounded suffix retains the prefix and applies a tombstone against it', () 
 		for (let i = 0; i < 3; i++) { store.add({ path: 'new/' + i, value: payload }); store.commit() }
 		const result = store.maintain({ workspaceBytes: 256 * 1024 })
 		assert.equal(result.prefix_segments, 1)
-		assert(result.tape_bytes < before.length + 4 * 4128)
+		assert(result.tape_bytes < before.length + 4 * 2048)
 		assert(fs.readFileSync(file).subarray(0, before.length).equals(before))
 		assert.equal(store.get('base'), null)
 		assert(store.verify().repairable)
@@ -207,13 +210,13 @@ test('unrecoverable data aborts compaction without overwriting the tape', () => 
 	try {
 		const part = store.segments[1]
 		const damage = fs.readFileSync(file)
-		const first = TapeStore._parseRowMeta(damage.subarray(part.start, part.start + 258))
-		for (let at = part.start; at < part.end; at += 258) {
-			const row = TapeStore._parseRowMeta(damage.subarray(at, at + 258))
+		const first = TapeStore._parseRowMeta(damage.subarray(part.start, part.start + 128))
+		for (let at = part.start; at < part.end; at += 128) {
+			const row = TapeStore._parseRowMeta(damage.subarray(at, at + 128))
 			if (row.group === first.group) damage[at] ^= 1
 		}
 		// Remove a seventeenth data cell in the same group.
-		damage[part.start + 64] ^= 1
+		damage[part.start + 32] ^= 1
 		fs.writeFileSync(file, damage)
 		fs.utimesSync(file, new Date(), new Date(Date.now() + 2000))
 		assert.throws(() => store.maintain(), /repair capacity|reconstruct/)

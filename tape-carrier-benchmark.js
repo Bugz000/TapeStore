@@ -3,19 +3,27 @@
 const fs = require('node:fs')
 const path = require('node:path')
 const assert = require('node:assert/strict')
+const { TapeStore } = require('./tape-store')
 
 const source = process.argv[2] || path.join(__dirname, 'bench', 'matrix', 'matrix-sample.tape')
 const name = path.basename(source, path.extname(source))
 const output = path.join(__dirname, 'bench', 'carrier', name)
 const physical = fs.readFileSync(source)
-const text = physical.toString('utf16le')
-assert(text.endsWith('\n'), 'input must be a UTF-16LE tape')
-const rows = text.slice(0, -1).split('\n')
-const symbols = Buffer.allocUnsafe(rows.length * 128)
-for (const [i, row] of rows.entries()) {
-	assert(/^[\u2800-\u28ff]{128}$/.test(row), 'input rows must have 128 Braille glyphs')
-	for (let j = 0; j < row.length; j++) symbols[i * 128 + j] = row.charCodeAt(j) - 0x2800
+const store = TapeStore.open(source, { readOnly: true, prefetchPages: false })
+const { encoding, bytes: rowBytes } = store.rowLayout
+store.close(false)
+assert.equal(physical.length % rowBytes, 0)
+const count = physical.length / rowBytes
+const symbols = Buffer.allocUnsafe(count * 128)
+const { symbols: decodeSymbols } = TapeStore.rowGeometry()
+for (let i = 0; i < count; i++) {
+	const row = decodeSymbols(physical.subarray(i * rowBytes, (i + 1) * rowBytes))
+	assert(row, 'input rows must have 128 intact display values')
+	row.copy(symbols, i * 128)
 }
+const rows = Array.from({ length: count }, (_, i) =>
+	Array.from(symbols.subarray(i * 128, (i + 1) * 128), byte => String.fromCharCode(0x2800 + byte)).join(''))
+const text = rows.join('\n') + '\n'
 
 fs.mkdirSync(output, { recursive: true })
 const binaryPath = path.join(output, 'raw-rows.bin')
@@ -23,13 +31,14 @@ fs.writeFileSync(binaryPath, symbols)
 const binary = fs.readFileSync(binaryPath)
 assert(binary.equals(symbols), 'binary file changed the symbol stream')
 
-const restored = Buffer.alloc(physical.length)
+const restored = Buffer.alloc(rows.length * 258)
 for (let row = 0; row < rows.length; row++) {
 	const offset = row * 258
 	for (let j = 0; j < 128; j++) restored.writeUInt16LE(0x2800 + binary[row * 128 + j], offset + j * 2)
 	restored[offset + 256] = 10
 }
-assert(restored.equals(physical), 'raw binary did not restore the original tape bytes')
+assert.equal(restored.toString('utf16le'), text)
+if (encoding === 'utf16le') assert(restored.equals(physical), 'raw binary did not restore the original tape bytes')
 
 const sample = binary.subarray(0, 10 * 128)
 fs.writeFileSync(path.join(output, 'first-10-rows.bin'), sample)
@@ -77,7 +86,7 @@ for (const [name, bits, encoding, rendered] of cases) {
 	const data = bits === 8 ? Buffer.from(decodedText, 'latin1') : Buffer.from((encoding === 'ascii' ? decodedText :
 		decodedText.replace(/[\u2800-\u283f]/g, glyph => alphabet[glyph.charCodeAt(0) - 0x2800])).slice(0, sixBits.length), 'base64')
 	assert(data.equals(symbols), `${name} changed the tape's symbol stream`)
-	table.push([name, bits, byteLength / rowCount, rowCount, byteLength, (100 * (byteLength / physical.length - 1)).toFixed(2)])
+	table.push([name, bits, byteLength / rowCount, rowCount, byteLength, (100 * (byteLength / restored.length - 1)).toFixed(2)])
 }
 for (const encoding of ['utf16le', 'utf8']) {
 	const target = path.join(output, `octant-rows-${encoding}.txt`)
@@ -99,9 +108,9 @@ for (const encoding of ['utf16le', 'utf8']) {
 	assert(values.equals(binary), 'octants did not preserve the tape symbol stream')
 	const meanRowBytes = Number((encoded.length / rows.length).toFixed(3))
 	table.push([`Octant blocks ${encoding === 'utf8' ? 'UTF-8' : 'UTF-16LE'}`, 8, meanRowBytes, rows.length, encoded.length,
-		(100 * (encoded.length / physical.length - 1)).toFixed(2)])
+		(100 * (encoded.length / restored.length - 1)).toFixed(2)])
 }
-table.push(['Raw binary', 8, 128, rows.length, binary.length, (100 * (binary.length / physical.length - 1)).toFixed(2)])
+table.push(['Raw binary', 8, 128, rows.length, binary.length, (100 * (binary.length / restored.length - 1)).toFixed(2)])
 const report = table.map(row => row.join('\t')).join('\n') + '\n'
 const destination = path.join(process.argv[2] ? output : path.join(__dirname, 'benchstats'), 'carrier-density.tsv')
 fs.mkdirSync(path.dirname(destination), { recursive: true })

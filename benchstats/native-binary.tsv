@@ -1,0 +1,4 @@
+Mode	Bytes	Modeled 4 KiB allocation (B)	Sorted lookup incl. open (ms)	Random lookup incl. open (ms)	Random files/s	Pack or buffered write (ms)	Full verify (ms)	IM
+Raw files	5083959	8192000	366.4	359.8	5559	1405.2	—	IM+0
+UTF-16LE Braille with parity	3021696	3022848	130.8	135.0	14810	1087.8	195.3	IM+176
+Native binary with parity	1499136	1499136	125.4	123.0	16260	985.1	153.7	IM+300
