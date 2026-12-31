@@ -478,9 +478,30 @@ class TapeDB {
 
 	getFile(path) { return this._get(archivePath(path)) }
 
-	fileMap(path, options) {
+	fileMap(path, options = {}) {
 		const { inspectTape } = require('./tape-map')
-		return inspectTape(this.store, { ...options, path: path === undefined ? undefined : archivePath(path) })
+		const key = path === undefined ? undefined : archivePath(path)
+		if (key && !options.directory && options.lens === 'decoded') {
+			return this.fileMapDecoded(key, options)
+		}
+		return inspectTape(this.store, { ...options, path: key })
+	}
+
+	fileMapDecoded(path, { page, maxRows }) {
+		const record = this.store.get(archivePath(path))
+		if (!record) return null
+		const rows = []
+		const pageBytes = maxRows * 128
+		const start = page * pageBytes
+		const end = Math.min(record.data.length, start + pageBytes)
+		for (let offset = start; offset < end; offset += 128)
+			rows.push({ offset, hex: record.data.subarray(offset, Math.min(offset + 128, end)).toString('hex') })
+		return { path: record.path, decoded: true, bytes: record.data.length, rows, page, pages: Math.ceil(record.data.length / pageBytes) }
+	}
+
+	fileMapRange(options) {
+		const { inspectTapeRange } = require('./tape-map')
+		return inspectTapeRange(this.store, options)
 	}
 
 	async fileMapCell(options) {

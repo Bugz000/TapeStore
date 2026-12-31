@@ -4,8 +4,9 @@ const $ = id => document.getElementById(id)
 const value = id => $(id).value.trim()
 const state = { mounted: false, readOnly: true, busy: false, view: 'documents', collection: 'notes', pages: [undefined],
 	fileAfter: undefined, stagedOffset: 0, library: '', libraryOffset: 0, file: null, sqliteOffset: 0, sqliteKey: null }
-const tapeMap = { pinned: null, hovered: null, request: null, results: null, timer: null }
-const inspectedByte = { node: null, request: null, timer: null, next: null }
+const tapeMap = { hovered: null, trace: null, active: null, request: null, results: null, timer: null, maintenance: false }
+const inspectedByte = { line: null, column: null, marker: null, request: null, timer: null, next: null }
+const mapWindowRows = 192
 const mapLabels = { data: 'Data cell 1', 'data-alt': 'Data cell 2', 'data-third': 'Data cell 3', selected: 'Selected payload',
 	page: 'Selected shared page', dependency: 'Referenced data', parity: 'Reed–Solomon parity', recovery: 'Parity for selection',
 	frame: 'Selected frame metadata', reference: 'Payload reference', index: 'Segment index', metadata: 'Row address',
@@ -70,11 +71,13 @@ function run(action) {
 
 const on = (id, action, event = 'click') => $(id).addEventListener(event, run(action))
 const fileSize = bytes => bytes < 1024 ? bytes.toLocaleString() + ' B' : (bytes / 1024 ** (bytes < 1024 ** 2 ? 1 : 2)).toLocaleString(undefined, { maximumFractionDigits: 1 }) + (bytes < 1024 ** 2 ? ' KiB' : ' MiB')
-const maintenanceView = makeMaintenanceView(element, fileSize)
+const maintenanceView = makeMaintenanceView(element, fileSize, jumpToTrace)
 const archiveDirectory = () => $('directory').value.replace(/\\/g, '/').replace(/\/+$/, '')
 
 async function refresh() {
 	const info = await request('info')
+	const switched = state.libraryPath !== info.libraryPath
+	state.libraryPath = info.libraryPath
 	state.mounted = info.attached
 	state.readOnly = info.readOnly
 	$('tape-name').textContent = info.name || 'No tape open'
@@ -91,8 +94,12 @@ async function refresh() {
 	if (!state.mounted) {
 		$('collections').replaceChildren()
 		$('metrics').replaceChildren()
+		tapeMap.hovered = tapeMap.trace = null
+		clearTapeMap('Open a tape to see its rows.')
 		return
 	}
+	if (switched) tapeMap.hovered = tapeMap.trace = null
+	if (switched || !tapeMap.results && !tapeMap.request) void showTapeMap()
 	const collections = await request('collections')
 	$('collections').replaceChildren(...collections.map(name => {
 		const button = control(name, run(() => useCollection(name)))
@@ -260,7 +267,6 @@ async function stage(route, data, id) {
 
 function clearFile() {
 	state.file = null
-	tapeMap.pinned = null
 	tapeMap.hovered = null
 	$('file-title').textContent = 'File preview'
 	$('file-info').textContent = 'Choose a file to view it.'
@@ -270,63 +276,110 @@ function clearFile() {
 	$('sqlite').hidden = true
 }
 
-function renderTapeMap() {
+function wholeTape(result) { return result && Number.isSafeInteger(result.from) && !result.path }
+
+function tapeScroll(result, scrollTop = $('map-rows').scrollTop) {
+	const map = $('map-rows')
+	const step = (value('map-format') === 'hex' ? 9 : 8) * Math.ceil(128 / Number(value('map-width')))
+	const natural = result.totalRows * step
+	const height = Math.min(natural, 8_000_000)
+	const viewport = Math.max(0, map.clientHeight - 4)
+	const scale = natural > height ? (natural - viewport) / Math.max(1, height - viewport) : 1
+	return { height, step, scale, first: scrollTop * scale / step, viewport: viewport / step }
+}
+
+function positionTapeWindow(result) {
+	const map = $('map-rows')
+	const window = map.querySelector('.map-window')
+	if (!window) return
+	const { height, step, first } = tapeScroll(result)
+	window.parentElement.style.height = height + 'px'
+	window.style.top = map.scrollTop + (result.from - first) * step + 'px'
+}
+
+function renderTapeMap(scrollTop = $('map-rows').scrollTop) {
 	const result = tapeMap.results
 	if (!result) return
+	if (typeof scrollTop !== 'number') scrollTop = $('map-rows').scrollTop
 	const hex = value('map-format') === 'hex'
 	const width = Number(value('map-width'))
-	const status = [result.path
-		? result.path + (result.directory ? '/ · ' + result.files + ' files in this batch' : '')
-		: 'Physical tape order. Hover over a file or folder to locate its rows.',
-	result.groupCount ? result.groupCount.toLocaleString() + ' groups · Page ' + (result.page + 1) + ' of ' + result.pages : 'No indexed rows to show.',
+	const whole = wholeTape(result)
+	const status = [result.summary || (result.path
+		? result.path + (result.directory ? '/ · ' + result.files + ' files' : result.decoded ? ' · decoded file bytes' : ' · stored rows')
+		: 'Whole tape · ' + (result.totalRows ?? 0).toLocaleString() + ' rows. Scroll to browse.'),
+	result.sharedPage ? 'Shared compressed page. Choose File bytes for this file alone.' : '',
+	whole && result.rows.length ? 'Rows ' + (result.from + 1).toLocaleString() + '–' + (result.from + result.rows.length).toLocaleString() + '.'
+		: result.pages > 1 ? 'Page ' + (result.page + 1) + ' of ' + result.pages : '',
+	!result.rows.length ? 'No rows to display.' : '',
 	result.limitedReferences ? 'Some reference targets could not be mapped within this preview.' : '',
-	result.encoding === 'binary' ? result.rowBytes + '-byte binary rows.' : 'Legacy ' + result.encoding.toUpperCase() + ' rows shown as decoded byte values.']
+	result.encoding && result.encoding !== 'binary' ? result.encoding.toUpperCase() + ' tape.' : '']
 	$('map-status').textContent = status.filter(Boolean).join(' ')
-	$('map-prev').disabled = result.page === 0
-	$('map-next').disabled = result.page + 1 >= result.pages
+	$('map-prev').disabled = whole ? result.from === 0 : result.page === 0
+	$('map-next').disabled = whole ? result.from + result.rows.length >= result.totalRows : result.page + 1 >= result.pages
 	$('map-next-files').hidden = result.nextAfter === undefined
+	const map = $('map-rows')
+	map.dataset.format = hex ? 'hex' : 'braille'
 	const fragment = document.createDocumentFragment()
-	for (const row of result.rows) {
+	for (const [index, row] of result.rows.entries()) {
 		const bytes = row.hex?.match(/../g)
-		for (let start = 0; start < 128; start += width) {
+		const length = result.decoded ? bytes.length : 128
+		const runs = row.runs || [{ start: 0, end: length, kind: 'selected' }]
+		for (let start = 0; start < length; start += width) {
 			const line = element('div', undefined, 'map-line')
-			line.dataset.segment = row.segment
-			line.dataset.sequence = row.sequence
-			const label = start ? '+' + start : row.offset === null ? 'missing' : '0x' + row.offset.toString(16).toUpperCase()
-			const location = element('span', label, 'map-offset')
-			location.title = 'Segment ' + (row.segment + 1) + ', group ' + row.group + ', stripe ' + (row.stripe + 1) + ', column ' + start
+			line.dataset.row = index
+			line.dataset.start = start
+			if (row.offset !== null) line.title = (result.decoded ? 'File offset ' : 'Tape offset ') + '0x' + row.offset.toString(16).toUpperCase()
 			const body = element('span', undefined, 'map-values')
-			for (const run of row.runs) {
+			for (const run of runs) {
 				for (let from = Math.max(run.start, start); from < Math.min(run.end, start + width);) {
 					const cell = Math.floor(from / 32)
-					const to = Math.min(run.end, start + width, (cell + 1) * 32)
-					const damaged = row.damaged[cell] === true
-					const part = element('span', undefined, 'map-' + run.kind + (damaged || !bytes ? ' map-damaged' : ''))
-					part.title = mapLabels[run.kind] + ', columns ' + from + '–' + (to - 1) + (damaged ? ' · CRC mismatch or unreadable row' : '')
-					for (let column = from; column < to; column++) {
-						const code = bytes?.[column]
-						const glyph = code ? String.fromCharCode(0x2800 + parseInt(code, 16)) : '·'
-						const byte = element('span', hex ? (code ?? '??') + ' ' : glyph, 'map-byte')
-						byte.dataset.column = column
-						part.append(byte)
-					}
+					let to = Math.min(run.end, start + width, (cell + 1) * 32)
+					if (row.focus?.[0] > from) to = Math.min(to, row.focus[0])
+					if (row.focus?.[1] > from) to = Math.min(to, row.focus[1])
+					const inFocus = row.focus && from >= row.focus[0] && from < row.focus[1]
+					const dimmed = result.path && !['selected', 'page', 'frame', 'reference', 'dependency', 'recovery', 'selected-checksum', 'locator'].includes(run.kind)
+					const damaged = row.damaged?.[cell] === true
+					const slice = bytes?.slice(from, to) || Array(to - from).fill(null)
+					const content = hex ? slice.map(byte => byte ?? '??').join(' ') + ' '
+						: slice.map(byte => byte ? String.fromCharCode(0x2800 + parseInt(byte, 16)) : '·').join('')
+					const part = element('span', content, 'map-run map-' + run.kind + (damaged || !bytes ? ' map-damaged' : ''))
+					part.dataset.from = from
+					part.dataset.to = to
+					if (dimmed) part.dataset.context = 'true'
+					if (inFocus) part.dataset.focus = 'true'
 					body.append(part)
 					from = to
 				}
 			}
-			line.append(location, body)
+			line.append(body)
 			fragment.append(line)
 		}
 	}
 	resetByteInspector()
-	$('map-rows').replaceChildren(fragment)
+	if (whole) {
+		const spacer = element('div', undefined, 'map-spacer')
+		const window = element('div', undefined, 'map-window')
+		window.append(fragment)
+		spacer.append(window)
+		spacer.style.height = tapeScroll(result).height + 'px'
+		map.replaceChildren(spacer)
+		map.scrollTop = scrollTop
+		positionTapeWindow(result)
+	} else map.replaceChildren(fragment)
+	if (result.owners) {
+		$('map-cell-title').textContent = 'Affected files'
+		$('map-cell-status').textContent = result.total.toLocaleString() + ' indexed entries · ' + (result.capture ? 'captured during repair' : 'intersect the moved rows')
+		renderMapOwners(result)
+	}
+	if (result.mark) markMapLocation(result.mark)
 }
 
 function resetByteInspector() {
 	clearTimeout(inspectedByte.timer)
 	inspectedByte.request?.abort()
-	inspectedByte.node?.removeAttribute('data-inspected')
-	inspectedByte.node = null
+	inspectedByte.marker?.remove()
+	inspectedByte.line = inspectedByte.marker = null
+	inspectedByte.column = null
 	inspectedByte.next = null
 	$('map-cell-title').textContent = 'Byte inspector'
 	$('map-cell-status').textContent = 'Hover over a Braille glyph or hex byte. Use arrow keys when the tape rows have focus.'
@@ -335,96 +388,230 @@ function resetByteInspector() {
 	$('map-cell-more').hidden = true
 }
 
+function mapFileRows(owners) {
+	const affected = new Set()
+	for (const owner of owners) {
+		const parts = owner.path.split('/')
+		for (let i = 1; i <= parts.length; i++) affected.add(parts.slice(0, i).join('/'))
+	}
+	for (const row of $('file-results').querySelectorAll('[data-file-path]')) {
+		if (affected.has(row.dataset.filePath)) row.dataset.affected = 'true'
+		else delete row.dataset.affected
+	}
+}
+
+function renderMapOwners(result, append = false) {
+	if (!append) $('map-cell-files').replaceChildren()
+	for (const owner of result.owners) {
+		const label = owner.document ? owner.document.collection + ' / ' + owner.document.id : owner.path
+		const item = element('li')
+		if (owner.state === 'current' && !owner.document && !owner.path.startsWith('@tapedb/')) {
+			item.append(control(label, run(async () => {
+				if (state.view !== 'files') await showView('files')
+				await inspectFile(owner.path)
+			}), 'record-link'))
+		} else item.append(element('span', label))
+		const relation = { selected: 'payload', page: 'shared page', dependency: 'shared reference target', frame: 'frame metadata', reference: 'reference descriptor' }
+		item.append(element('small', relation[owner.relation] + (owner.state === 'current' ? '' : ' · ' + owner.state)))
+		$('map-cell-files').append(item)
+	}
+	$('map-cell-files').hidden = !result.total
+	inspectedByte.next = result.next
+	$('map-cell-more').hidden = result.next == null
+}
+
+function describeMapCell(result) {
+	const count = result.total.toLocaleString()
+	if (result.kind === 'parity') return count + ' file or record entries depend on this group. Every parity cell protects the same group.' +
+		(result.includesIndex ? ' It also protects part of the segment index.' : '')
+	if (result.kind === 'data') return result.total ? count + ' file or record entries use this byte.' : 'No indexed file or record uses this byte.'
+	if (result.kind === 'index') return 'This byte stores part of the compressed catalog for the segment.'
+	if (result.kind === 'padding') return 'This byte fills unused space at the end of a group.'
+	return 'This byte stores ' + (result.field ?? 'row metadata').replace(/[A-Z]/g, letter => ' ' + letter.toLowerCase()) + '.'
+}
+
 async function findByteOwners(offset = 0) {
-	const byte = inspectedByte.node
-	if (!byte) return
-	const row = byte.closest('.map-line')
+	const { line, column } = inspectedByte
+	const map = tapeMap.results
+	if (!line || !map) return
+	const row = map.rows[Number(line.dataset.row)]
+	if (map.decoded || map.capture) {
+		$('map-cell-title').textContent = map.decoded ? 'Decoded byte at ' + (row.offset + column) : 'Captured group ' + row.group + ' · stripe ' + (row.stripe + 1) + ' · column ' + column
+		$('map-cell-status').textContent = map.decoded ? map.path : 'Affected files captured during repair.'
+		if (map.capture) renderMapOwners(map)
+		return
+	}
 	const controlRequest = new AbortController()
 	inspectedByte.request = controlRequest
 	try {
-		const result = await request('tape-map/cell', { params: { ...row.dataset, column: byte.dataset.column,
-			revision: tapeMap.results.revision, offset }, signal: controlRequest.signal })
-		if (controlRequest.signal.aborted || byte !== inspectedByte.node) return
+		const result = await request('tape-map/cell', { params: { segment: row.segment, sequence: row.sequence, column,
+			revision: map.revision, offset }, signal: controlRequest.signal })
+		if (controlRequest.signal.aborted || line !== inspectedByte.line || column !== inspectedByte.column) return
 		const names = { parity: 'Parity', data: 'Stored byte', index: 'Segment index', padding: 'Unused capacity', metadata: 'Row metadata' }
 		$('map-cell-title').textContent = names[result.kind] + ' · group ' + result.group + ' · stripe ' + (result.stripe + 1) + ' · column ' + result.column
-		const count = result.total.toLocaleString()
-		const text = {
-			parity: count + ' file or record entries depend on this group. Every parity cell in the group protects the same data.' +
-				(result.includesIndex ? ' The group also protects part of the segment index.' : ''),
-			data: result.total ? count + ' file or record entries use this byte.' : 'No indexed file or record uses this byte.',
-			index: 'This byte stores part of the compressed catalog for the segment.',
-			padding: 'This byte fills unused space at the end of a group.',
-			metadata: 'This byte stores the row’s ' + result.field.replace(/[A-Z]/g, letter => ' ' + letter.toLowerCase()) + '.'
-		}
-		$('map-cell-status').textContent = text[result.kind] + (result.limited ? ' Some references could not be read.' : '')
-		if (!offset) $('map-cell-files').replaceChildren()
-		const relations = { selected: 'payload', page: 'shared page', dependency: 'shared reference target', frame: 'frame metadata', reference: 'reference descriptor' }
-		for (const owner of result.owners) {
-			const label = owner.document ? owner.document.collection + ' / ' + owner.document.id : owner.path
-			const item = element('li')
-			if (owner.state === 'current' && !owner.document) item.append(control(label, run(() => inspectFile(owner.path)), 'record-link'))
-			else item.append(element('span', label))
-			item.append(element('small', relations[owner.relation] + (owner.state === 'current' ? '' : ' · ' + owner.state)))
-			$('map-cell-files').append(item)
-		}
-		$('map-cell-files').hidden = !result.total
-		inspectedByte.next = result.next
-		$('map-cell-more').hidden = result.next === null
+		$('map-cell-status').textContent = describeMapCell(result) + (result.limited ? ' Some references could not be read.' : '')
+		renderMapOwners(result, offset > 0)
 	} catch (error) {
-		if (!controlRequest.signal.aborted && byte === inspectedByte.node) $('map-cell-status').textContent = error.message
+		if (!controlRequest.signal.aborted && line === inspectedByte.line) $('map-cell-status').textContent = error.message
 	}
 }
 
-function selectMapByte(byte) {
-	if (!byte || inspectedByte.node === byte) return
+function selectMapByte(line, column) {
+	const run = [...line.querySelectorAll('.map-run')].find(part => column >= Number(part.dataset.from) && column < Number(part.dataset.to))
+	if (!run || inspectedByte.line === line && inspectedByte.column === column) return
 	resetByteInspector()
-	inspectedByte.node = byte
-	byte.dataset.inspected = 'true'
-	$('map-cell-status').textContent = 'Looking up column ' + byte.dataset.column + '…'
+	inspectedByte.line = line
+	inspectedByte.column = column
+	const marker = element('span', undefined, 'map-marker')
+	const length = Number(run.dataset.to) - Number(run.dataset.from)
+	marker.style.left = (column - Number(run.dataset.from)) * 100 / length + '%'
+	marker.style.width = 100 / length + '%'
+	run.append(marker)
+	inspectedByte.marker = marker
+	$('map-cell-status').textContent = 'Looking up column ' + column + '…'
 	inspectedByte.timer = setTimeout(findByteOwners, 70)
 }
 
-$('map-rows').addEventListener('pointerover', event => selectMapByte(event.target.closest('.map-byte')))
-$('map-rows').addEventListener('click', event => selectMapByte(event.target.closest('.map-byte')))
+function selectPointerByte(event) {
+	const run = event.target.closest('.map-run')
+	if (!run) return
+	const bounds = run.getBoundingClientRect()
+	const from = Number(run.dataset.from)
+	const length = Number(run.dataset.to) - from
+	const index = Math.max(0, Math.min(length - 1, Math.floor((event.clientX - bounds.left) / bounds.width * length)))
+	selectMapByte(run.closest('.map-line'), from + index)
+}
+
+$('map-rows').addEventListener('pointermove', selectPointerByte)
+$('map-rows').addEventListener('click', selectPointerByte)
 $('map-rows').addEventListener('keydown', event => {
-	const delta = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -Number(value('map-width')), ArrowDown: Number(value('map-width')) }[event.key]
+	const width = Number(value('map-width'))
+	const delta = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -width, ArrowDown: width }[event.key]
 	if (!delta) return
 	event.preventDefault()
-	const bytes = [...$('map-rows').querySelectorAll('.map-byte')]
-	const index = inspectedByte.node ? bytes.indexOf(inspectedByte.node) + delta : 0
-	const byte = bytes[Math.max(0, Math.min(bytes.length - 1, index))]
-	selectMapByte(byte)
-	byte?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+	const lines = [...$('map-rows').querySelectorAll('.map-line')]
+	if (!lines.length) return
+	const index = inspectedByte.line ? lines.indexOf(inspectedByte.line) : 0
+	const start = Number(lines[index].dataset.start)
+	const at = Math.max(0, Math.min(lines.length * width - 1, index * width + (inspectedByte.line ? inspectedByte.column - start + delta : 0)))
+	const line = lines[Math.floor(at / width)]
+	selectMapByte(line, Number(line.dataset.start) + at % width)
+	line.scrollIntoView({ block: 'nearest', inline: 'nearest' })
 })
-on('map-cell-more', () => inspectedByte.next === null ? undefined : findByteOwners(inspectedByte.next))
 
-async function showTapeMap(target = tapeMap.hovered ?? tapeMap.pinned, page = 0) {
+function markMapLocation({ row, column }) {
+	const map = $('map-rows')
+	const lines = [...map.querySelectorAll('.map-line[data-row="' + row + '"]')]
+	const line = lines.find((candidate, i) => !lines[i + 1] || column < Number(lines[i + 1].dataset.start))
+	if (!line) return
+	for (const part of line.querySelectorAll('.map-run')) {
+		if (column >= Number(part.dataset.from) && column < Number(part.dataset.to)) part.dataset.focus = 'true'
+	}
+	map.scrollTop = Math.max(0, line.offsetTop - map.clientHeight / 3)
+}
+
+function clearTapeMap(message) {
 	clearTimeout(tapeMap.timer)
 	tapeMap.request?.abort()
+	tapeMap.request = tapeMap.results = null
+	tapeMap.active = null
+	resetByteInspector()
+	$('map-status').textContent = message
+	$('map-rows').replaceChildren()
+	$('map-prev').disabled = $('map-next').disabled = true
+	$('map-next-files').hidden = true
+	mapFileRows([])
+}
+
+function displayTapeMap(target, result, scrollTop = 0) {
+	tapeMap.active = target
+	tapeMap.results = result
+	renderTapeMap(scrollTop)
+	if (!wholeTape(result) && !result.mark) $('map-rows').scrollTop = 0
+	mapFileRows(result.owners ?? tapeMap.trace?.owners ?? [])
+}
+
+async function showTapeMap(target = tapeMap.hovered ?? tapeMap.trace, page = 0, from) {
+	clearTimeout(tapeMap.timer)
+	tapeMap.request?.abort()
+	if (target?.capture) {
+		tapeMap.request = null
+		displayTapeMap(target, target.capture)
+		return
+	}
+	if (!state.mounted || tapeMap.maintenance) return
 	const controller = new AbortController()
 	tapeMap.request = controller
+	const map = $('map-rows')
+	const maxRows = Math.max(mapWindowRows, Math.min(256, Math.ceil((map.clientHeight / 8 + 32) / 16) * 16))
 	try {
-		const result = await request('tape-map', { params: { ...target, page }, signal: controller.signal })
+		const result = target?.range
+			? await request('tape-map/range', { params: { ...target.range, rows: maxRows, page }, signal: controller.signal })
+			: await request('tape-map', { params: { ...target, rows: maxRows, page, from, lens: value('map-lens') }, signal: controller.signal })
 		if (controller.signal.aborted) return
-		tapeMap.results = result
-		renderTapeMap()
-		$('map-rows').scrollTop = 0
+		if (target?.range) {
+			result.summary = 'Moved chunk · ' + fileSize(result.length) + ' from 0x' + result.start.toString(16).toUpperCase()
+			target.owners = result.owners
+			result.mark = { row: 0, column: result.rows[0]?.focus[0] ?? 0 }
+		}
+		const scroll = wholeTape(result) ? (from === undefined ? 0 : map.scrollTop) : 0
+		displayTapeMap(target, result, scroll)
 	} catch (error) {
-		if (controller.signal.aborted) return
-		tapeMap.results = null
-		resetByteInspector()
-		$('map-status').textContent = error.message
-		$('map-rows').replaceChildren()
-		$('map-prev').disabled = $('map-next').disabled = true
-		$('map-next-files').hidden = true
+		if (!controller.signal.aborted) clearTapeMap(error.message)
+	} finally { if (tapeMap.request === controller) tapeMap.request = null }
+}
+
+function followWholeTapeScroll() {
+	const result = tapeMap.results
+	if (!wholeTape(result) || tapeMap.hovered || tapeMap.trace || tapeMap.maintenance) return
+	positionTapeWindow(result)
+	const { first, viewport } = tapeScroll(result)
+	if (first >= result.from && first + viewport + 8 < result.from + result.rows.length ||
+		first >= result.from && result.from + result.rows.length >= result.totalRows) return
+	const from = Math.max(0, Math.floor((first - 24) / 32) * 32)
+	if (from === result.from) return
+	clearTimeout(tapeMap.timer)
+	tapeMap.timer = setTimeout(() => showTapeMap(null, Math.floor(from / mapWindowRows), from), 25)
+}
+
+$('map-rows').addEventListener('scroll', followWholeTapeScroll, { passive: true })
+
+function stepTapePage(direction) {
+	const map = tapeMap.results
+	if (wholeTape(map)) {
+		const { step, scale, first } = tapeScroll(map)
+		$('map-rows').scrollTop = Math.max(0, first + direction * mapWindowRows) * step / scale
+		return followWholeTapeScroll()
 	}
+	return showTapeMap(tapeMap.active, Math.max(0, (map?.page ?? 0) + direction))
 }
 
 function focusTapeMap(target) {
+	if (!target && !tapeMap.hovered && !tapeMap.active?.path && tapeMap.results) return
 	tapeMap.hovered = target
 	clearTimeout(tapeMap.timer)
 	tapeMap.request?.abort()
-	tapeMap.timer = setTimeout(() => showTapeMap(), 90)
+	if (target) tapeMap.timer = setTimeout(() => showTapeMap(target), 70)
+	else if (tapeMap.active?.path || !tapeMap.results) void showTapeMap()
+}
+
+function jumpToTrace(location) {
+	tapeMap.hovered = null
+	if (location.capture) {
+		const capture = location.capture
+		const row = capture.rows.findIndex(row => row.stripe === location.stripe)
+		const rows = capture.rows.map(item => item.stripe === location.stripe ? { ...item, focus: [location.column, location.column + 32] } : item)
+		tapeMap.trace = { capture: { ...capture, rows, capture: true, next: null, page: 0, pages: 1,
+			mark: { row, column: location.column }, summary: 'Captured repair · segment ' + (capture.segment + 1) + ' · group ' + capture.group },
+			owners: capture.owners }
+	} else {
+		tapeMap.trace = { range: location.range }
+		if (tapeMap.maintenance) {
+			$('map-status').textContent = 'The moved rows will open when maintenance finishes.'
+			return
+		}
+	}
+	void showTapeMap(tapeMap.trace)
 }
 
 async function browse(after) {
@@ -445,17 +632,22 @@ async function browse(after) {
 		$('directory').value = path
 		$('file-query').value = ''
 		clearFile()
+		tapeMap.trace = null
+		void showTapeMap(null)
 		await browse()
 	})
 	$('next-files').disabled = !state.fileAfter
 	const items = results.map(file => {
 		const row = element('div', undefined, 'result-row')
+		row.dataset.filePath = file.path
 		const target = { path: file.path, directory: file.type === 'directory' }
 		const open = control(target.directory ? file.name + '/' : file.name, run(async () => {
 			if (file.type === 'directory') {
 				$('directory').value = file.path
 				$('file-query').value = ''
 				clearFile()
+				tapeMap.trace = null
+				void showTapeMap(null)
 				await browse()
 			} else await inspectFile(file.path)
 		}), 'record')
@@ -475,15 +667,12 @@ async function browse(after) {
 	if (after) $('file-results').append(...items)
 	else {
 		$('file-results').replaceChildren(...(items.length ? items : [element('p', 'No matching files.', 'empty')]))
-		tapeMap.hovered = null
-		if (!state.file) tapeMap.pinned = directory ? { path: directory, directory: true } : null
-		void showTapeMap()
+		focusTapeMap(null)
 	}
+	mapFileRows(tapeMap.trace?.owners ?? [])
 }
 
 async function inspectFile(path) {
-	tapeMap.pinned = { path, directory: false }
-	void showTapeMap(tapeMap.pinned)
 	const preview = await request('file-preview', { params: { path } })
 	state.file = path
 	$('file-title').textContent = path
@@ -621,6 +810,7 @@ async function reviewChanges(offset = 0) {
 
 async function showView(view) {
 	state.view = view
+	if (view !== 'files' && tapeMap.hovered) focusTapeMap(null)
 	for (const button of document.querySelectorAll('[data-view]')) {
 		if (button.dataset.view === view) button.setAttribute('aria-current', 'page')
 		else button.removeAttribute('aria-current')
@@ -775,16 +965,21 @@ async function showPreview() {
 async function maintain(route, wait, summarize, input) {
 	$('operation-summary').textContent = wait
 	$('maintenance-result').textContent = ''
+	tapeMap.maintenance = true
 	try {
 		const result = await maintenanceView.start(route, input, summarize)
+		tapeMap.maintenance = false
 		$('operation-summary').textContent = summarize(result)
 		$('maintenance-result').textContent = JSON.stringify(result, null, 2)
 		await refresh()
 		await Promise.all([showMaintenanceSettings(), showPreview()])
+		if (!tapeMap.trace?.capture) await showTapeMap()
 	} catch (error) {
+		tapeMap.maintenance = false
 		$('operation-summary').textContent = error.message
+		if (tapeMap.trace?.range) await showTapeMap(tapeMap.trace)
 		throw error
-	}
+	} finally { tapeMap.maintenance = false }
 }
 on('verify', () => maintain('verify', 'Verifying tape…', result => result.repairable ?
 	'Verified ' + result.verified_records.toLocaleString() + ' records. ' + (result.damaged_cells || 0) + ' damaged cells.' : 'Tape has unrecoverable damage.'))
@@ -803,13 +998,26 @@ on('preview-refresh', showPreview)
 on('preview-width', showPreview, 'change')
 on('preview-format', showPreview, 'change')
 for (const id of ['map-width', 'map-format']) $(id).addEventListener('change', renderTapeMap)
-on('map-reset', () => { tapeMap.pinned = tapeMap.hovered = null; return showTapeMap(null) })
-on('map-prev', () => showTapeMap(tapeMap.pinned, Math.max(0, (tapeMap.results?.page ?? 0) - 1)))
-on('map-next', () => showTapeMap(tapeMap.pinned, (tapeMap.results?.page ?? 0) + 1))
+on('map-lens', () => showTapeMap(), 'change')
+$('map-reset').addEventListener('click', () => {
+	tapeMap.trace = tapeMap.hovered = null
+	clearTapeMap(tapeMap.maintenance ? 'Whole tape will reopen after maintenance.' : 'Opening the whole tape…')
+	void showTapeMap(null)
+})
+on('map-prev', () => stepTapePage(-1))
+on('map-next', () => stepTapePage(1))
 on('map-next-files', () => {
 	if (!tapeMap.results?.nextAfter) return
-	tapeMap.pinned = { path: tapeMap.results.path, directory: true, after: tapeMap.results.nextAfter }
-	return showTapeMap(tapeMap.pinned)
+	return showTapeMap({ path: tapeMap.results.path, directory: true, after: tapeMap.results.nextAfter })
+})
+on('map-cell-more', async () => {
+	if (inspectedByte.next == null) return
+	if (inspectedByte.line) return findByteOwners(inspectedByte.next)
+	if (!tapeMap.trace?.range) return
+	const result = await request('tape-map/range', { params: { ...tapeMap.trace.range, rows: 16, offset: inspectedByte.next } })
+	tapeMap.trace.owners.push(...result.owners)
+	mapFileRows(tapeMap.trace.owners)
+	renderMapOwners(result, true)
 })
 on('maintenance-profile', () => {
 	const preset = { fast: ['deflate', 1, 24, false, false], balanced: ['brotli', 6, 24, true, false], dense: ['best', 7, 48, true, true] }[value('maintenance-profile')]

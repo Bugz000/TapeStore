@@ -16,8 +16,8 @@ Open the printed address, usually [http://127.0.0.1:8787/](http://127.0.0.1:8787
 
 - **Tables** lets you find, save, merge, and delete JSON records or transfer them as NDJSON. Use **Batch edits** to review a set of changes before committing.
 - **Files** lets you upload folders, browse or search their contents, preview files, download, move, and delete them. Open a supported SQLite file to work with its tables and rows.
-- **Tape map** highlights the stored bytes for the file or folder you hover over. Green shows the selected data, violet shows shared bytes, and pink shows its recovery parity. Hover over a Braille glyph or hex byte to see the files that use it. Hover over parity to see the files protected by its group.
-- **Maintenance** verifies, repairs, and compacts a tape. Watch real repair inputs, restored bytes, journal allocation, relocation, and the final commit as they happen. Use **Replay** or scrub the timeline to inspect a step in Braille or hex. **Documentation → Anatomy of a tape** lets you build, damage, and recover a demo.
+- **Tape map** stays open beside every workspace view. Hover over a file or folder to isolate its stored rows. Opening a folder clears the selection. **Whole tape** returns to the first physical row. Scroll through the full tape while the viewer loads the nearby rows. Hover over a glyph or hex byte to see its owners. Choose **File bytes** to see the exact contents of one file in a shared compressed page.
+- **Maintenance** verifies, repairs, and compacts a tape. Watch real repair inputs, restored bytes, journal allocation, relocation, and the final commit as they happen. Click a parity input, reconstructed cell, or moved chunk to locate it in the tape map and see the affected files. Use **Replay** or scrub the timeline to inspect a step in Braille or hex. **Documentation → Anatomy of a tape** lets you build, damage, and recover a demo.
 
 ### How it performed on 2,000 real files
 
@@ -182,8 +182,9 @@ The server listens on loopback for one local user. Write requests under `/api/` 
 | `PUT /api/file` | Commit a raw-byte upload at `path` immediately. |
 | `GET`, `POST`, `DELETE /api/sqlite` | List SQLite tables and page or edit rows. The browser docs give the key, revision, and value formats. |
 | `GET /api/preview` | First 1–200 rows, using `format=braille` or `format=hex`. |
-| `GET /api/tape-map` | Paged row bytes plus annotated column spans. Optional `path` selects a file, with `directory=true` for a folder. |
+| `GET /api/tape-map` | Row bytes and annotated column spans. Use `from` for a zero-based position in whole-tape physical order. Optional `path` selects a file, with `directory=true` for a folder. Use `lens=decoded` for exact file bytes. |
 | `GET /api/tape-map/cell` | Inspect a zero-based `segment`, `sequence`, and `column`. Returns file owners for a data byte or for the entire group protected by a parity byte. Pass the map’s `revision` to check for a stale view. Use `next` as `offset` to page through owners. |
+| `GET /api/tape-map/range` | Locate a moved physical byte range using `start` and `length`. Returns the rows and affected files. Pass the replay’s `fingerprint` as `hash` to verify that the same row bytes are still there. |
 
 For example in PowerShell, with the server running:
 
@@ -268,7 +269,7 @@ New writes default to Brotli quality 6 for pages and standalone records. Set `co
 
 The default workspace is 64 MiB, with an 8 MiB source suffix limit. The Web UI shows the eligible region and the journal growth bound. After verifying the candidate, TapeStore writes a Reed–Solomon-protected redo region and seal inside the tape. Once the seal is durable it writes and verifies the destination, then truncates the journal and obsolete suffix. A writable open resumes a sealed transaction after interruption. Keep a single writer and reopen independent readers after compaction.
 
-The live view receives events from a maintenance worker while the same production engine writes and verifies the tape. Repair events include the actual parity stripe inputs, an intact data sample, and the reconstructed 32-byte cells. Reed–Solomon uses those inputs to compute the restored bytes. The compaction view shows measured journal allocation, decoded relocation samples, destination offsets, verification, and the durable final size. The trace keeps its most recent 1,024 events and includes byte-level details for the first 64 repaired groups. Replay controls only the view.
+The live view receives events from a maintenance worker while the same production engine writes and verifies the tape. Repair events include the actual parity stripe inputs, an intact data sample, and the reconstructed 32-byte cells. Reed–Solomon uses those inputs to compute the restored bytes. The compaction view shows measured journal allocation, decoded relocation samples, destination offsets, verification, and the durable final size. Repair links open captured rows from the time of repair. Relocation links open the destination on the mounted tape and check its recorded fingerprint. The trace keeps its most recent 1,024 events and includes byte-level details for the first 64 repaired groups. Replay controls only the view.
 
 Queued settings are tape records. The Web UI controls codec, level, page record limit, structural encodings, deduplication and parity. The Balanced preset uses Brotli quality 6. Previously saved maintenance settings remain authoritative until a new setting is queued. A partial suffix pass keeps whole-tape settings pending. A pass that would expand the selected region or exceed the workspace reports deferral. `node --test tape-maintenance.test.js` exercises actual process exits, journal corruption, tail reclamation, settings and legacy migration.
 

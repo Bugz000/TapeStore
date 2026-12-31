@@ -194,8 +194,25 @@ async function route(db, request, response, url) {
 		}
 		case 'GET /api/tape-map': {
 			const page = Number(get('page') ?? 0)
-			if (!Number.isSafeInteger(page) || page < 0) throw new TapeDBError('page must be a nonnegative integer', 400)
-			return send(response, db.fileMap(get('path'), { page, directory: get('directory') === 'true', after: get('after') }))
+			const maxRows = Number(get('rows') ?? 32)
+			const from = get('from') === undefined ? undefined : Number(get('from'))
+			if (!Number.isSafeInteger(page) || page < 0 || !Number.isInteger(maxRows) || maxRows < 16 || maxRows > 256 ||
+				from !== undefined && (!Number.isSafeInteger(from) || from < 0))
+				throw new TapeDBError('choose a nonnegative page and 16–256 rows', 400)
+			return send(response, requireRow(db.fileMap(get('path'), { page, from, maxRows, lens: get('lens'), directory: get('directory') === 'true', after: get('after') })))
+		}
+		case 'GET /api/tape-map/range': {
+			const fields = { start: get('start'), length: get('length'), page: get('page') ?? '0', maxRows: get('rows') ?? '192', offset: get('offset') ?? '0' }
+			if (Object.values(fields).some(value => !/^\d+$/.test(value ?? '') || !Number.isSafeInteger(Number(value))))
+				throw new TapeDBError('choose a byte offset and range length', 400)
+			const options = Object.fromEntries(Object.entries(fields).map(([key, value]) => [key, Number(value)]))
+			options.hash = get('hash')
+			if (!options.length || options.length > 65536 || options.maxRows < 16 || options.maxRows > 256 ||
+				!Number.isSafeInteger(options.start + options.length) || options.hash !== undefined && !/^[a-f0-9]{64}$/.test(options.hash))
+				throw new TapeDBError('choose a range of 1–65,536 bytes and 16–256 rows', 400)
+			const result = await db.fileMapRange(options)
+			if (result.stale) throw new TapeDBError('those bytes have moved since this operation was recorded', 409)
+			return send(response, result)
 		}
 		case 'GET /api/tape-map/cell': {
 			const fields = { segment: get('segment'), sequence: get('sequence'), column: get('column'), offset: get('offset') ?? '0' }

@@ -1,6 +1,6 @@
 'use strict'
 
-function makeMaintenanceView(element, fileSize) {
+function makeMaintenanceView(element, fileSize, locate) {
 	const byId = id => document.getElementById('trace-' + id)
 	const reduced = matchMedia('(prefers-reduced-motion: reduce)')
 	const labels = {
@@ -112,9 +112,21 @@ function makeMaintenanceView(element, fileSize) {
 		byId('regions').replaceChildren(...legend)
 	}
 
-	function byteCard(title, hex, role) {
-		const item = element('div', undefined, 'trace-cell trace-' + role)
+	function bindLocation(item, location) {
+		if (!location || !locate) return
+		item.type = 'button'
+		item.title = 'Locate these bytes in the tape map'
+		item.onclick = () => {
+			stopPlayback()
+			following = false
+			locate(location)
+		}
+	}
+
+	function byteCard(title, hex, role, location) {
+		const item = element(location && locate ? 'button' : 'div', undefined, 'trace-cell trace-' + role)
 		item.append(element('small', title), element('code', showBytes(hex)))
+		bindLocation(item, location)
 		return item
 	}
 
@@ -131,18 +143,21 @@ function makeMaintenanceView(element, fileSize) {
 		if (!isRepair && !isCopy) return
 		const sources = byId('sources')
 		const targets = byId('targets')
+		const atCell = cell => event.capture && { capture: event.capture, stripe: cell.stripe, column: cell.column }
+		const moved = isCopy ? { range: { start: event.destination, length: event.chunk_bytes, hash: event.fingerprint } } : null
+		const location = isRepair ? atCell(event.targets[0]) : moved
 		byId('source-title').textContent = isRepair ? 'Inputs to the parity solve' : 'Bytes decoded from the journal'
 		byId('target-title').textContent = isRepair ? 'Reconstructed cells' : 'Written to tape'
 		if (isRepair) {
-			const shards = event.sources.map(cell => byteCard('Parity stripe ' + (cell.stripe + 1) + ' · row ' + address(cell.row_offset), cell.hex, 'journal'))
+			const shards = event.sources.map(cell => byteCard('Parity stripe ' + (cell.stripe + 1) + ' · row ' + address(cell.row_offset), cell.hex, 'journal', atCell(cell)))
 			const notes = element('small', event.surviving_data_cells + ' intact data cells also used.')
 			const data = byteCard('Intact data cell ' + (event.data_sample.cell + 1) + ' · sample', event.data_sample.hex, 'kept')
 			sources.replaceChildren(...shards, data, notes)
 			targets.replaceChildren(...event.targets.map(cell => byteCard(
-				'Stripe ' + (cell.stripe + 1) + ' · ' + address(cell.row_offset) + ' · column ' + cell.column, cell.hex, 'replacement')))
+				'Stripe ' + (cell.stripe + 1) + ' · ' + address(cell.row_offset) + ' · column ' + cell.column, cell.hex, 'replacement', atCell(cell))))
 		} else {
-			sources.replaceChildren(byteCard('Journal starts at ' + address(event.journal_offset), event.hex, 'journal'))
-			targets.replaceChildren(byteCard(address(event.destination) + ' · ' + fileSize(event.chunk_bytes) + ' copied', event.hex, 'replacement'))
+			sources.replaceChildren(byteCard('Journal starts at ' + address(event.journal_offset), event.hex, 'journal', moved))
+			targets.replaceChildren(byteCard(address(event.destination) + ' · ' + fileSize(event.chunk_bytes) + ' copied', event.hex, 'replacement', moved))
 		}
 		const label = isRepair ? 'Solve →' : 'Copy →'
 		flow.append(element('span', label, 'trace-arrow'))
@@ -150,12 +165,17 @@ function makeMaintenanceView(element, fileSize) {
 		const sample = isRepair ? event.targets[0]?.hex : event.hex
 		if (!sample) return
 		if (isRepair) {
-			const inputs = element('span', showBytes((event.sources[0]?.hex ?? event.data_sample.hex).slice(0, 12)), 'trace-packet trace-input')
+			const sourceLocation = event.sources[0] && atCell(event.sources[0])
+			const inputs = element(sourceLocation && locate ? 'button' : 'span', showBytes((event.sources[0]?.hex ?? event.data_sample.hex).slice(0, 12)), 'trace-packet trace-input')
+			bindLocation(inputs, sourceLocation)
+			inputs.tabIndex = -1
 			flow.append(inputs)
 			animations.push(inputs.animate([{ left: '0%', opacity: 0 }, { opacity: 1, offset: 0.24 }, { left: '35%', opacity: 0 }],
 				{ duration: 310, easing: 'ease-in-out', fill: 'forwards' }))
 		}
-		const packet = element('span', showBytes(sample.slice(0, 16)), 'trace-packet')
+		const packet = element(location && locate ? 'button' : 'span', showBytes(sample.slice(0, 16)), 'trace-packet')
+		bindLocation(packet, location)
+		packet.tabIndex = -1
 		flow.append(packet)
 		animations.push(packet.animate([
 			{ left: isRepair ? '35%' : '0%', opacity: 0 },

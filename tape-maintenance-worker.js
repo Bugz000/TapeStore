@@ -2,6 +2,7 @@
 
 const { isMainThread, parentPort, Worker, workerData } = require('node:worker_threads')
 const { TapeStore } = require('./tape-store')
+const { captureRepairGroup } = require('./tape-map')
 
 function runMaintenance({ file, operation, workspaceBytes }, publish) {
 	return new Promise((resolve, reject) => {
@@ -21,19 +22,24 @@ if (!isMainThread) {
 	const started = performance.now()
 	let previous
 	let lastSent = -Infinity
+	let store
 	const progress = event => {
 		const elapsed = Math.round(performance.now() - started)
 		const major = ['repair-group', 'plan', 'reserve', 'verified', 'seal-durable', 'destination-verified', 'commit-durable'].includes(event.phase)
 		const finalGroup = event.groups !== undefined && event.groups === event.total_groups
 		const finalWrite = event.bytes !== undefined && event.bytes === event.total
 		if (!major && !finalGroup && !finalWrite && previous === event.phase && elapsed - lastSent < 65) return
+		if (event.phase === 'repair-group') {
+			try { event.capture = captureRepairGroup(store, event) }
+			catch { /* Repair has already completed this group. The trace is optional. */ }
+		}
 		parentPort.postMessage({ type: 'progress', elapsed, ...event })
 		previous = event.phase
 		lastSent = elapsed
 	}
 	try {
 		progress({ phase: 'opening' })
-		const store = TapeStore.open(file, { readOnly: operation === 'verify', prefetchPages: false })
+		store = TapeStore.open(file, { readOnly: operation === 'verify', prefetchPages: false })
 		let result
 		try {
 			const options = { workspaceBytes, progress, trace: true }

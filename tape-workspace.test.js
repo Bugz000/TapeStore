@@ -5,6 +5,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const { once } = require('node:events')
 const test = require('node:test')
+const vm = require('node:vm')
 const { TapeDB } = require('./tape-db')
 const { TapeStore } = require('./tape-store')
 const { makeServer } = require('./tape-web')
@@ -69,6 +70,9 @@ test('archive uploads commit together, show safe previews and support rename and
 	const preview = (await call('/api/file-preview?path=folder/sample.html')).result
 	assert.equal(preview.type, 'text/plain')
 	assert.equal(preview.text, content)
+	const decoded = (await call('/api/tape-map?path=folder/sample.html&lens=decoded')).result
+	assert.equal(decoded.decoded, true)
+	assert.equal(Buffer.from(decoded.rows[0].hex, 'hex').toString(), content)
 	await call('/api/file-inline?path=folder/sample.html', { status: 415 })
 	const download = await call('/api/file?path=folder/sample.html')
 	assert.match(download.headers.get('Content-Disposition'), /^attachment;/)
@@ -143,11 +147,14 @@ test('reverse byte lookup follows shared data and parity coverage and rejects st
 	assert.equal(data.kind, 'data')
 	assert.deepEqual(data.owners.map(({ path, relation }) => [path, relation]), [['a.bin', 'selected'], ['b.bin', 'dependency']])
 	const parityRows = map.rows.filter(item => item.group === row.group)
+	const app = fs.readFileSync(path.join(__dirname, 'web', 'app.js'), 'utf8')
+	const describe = vm.runInNewContext(app.slice(app.indexOf('function describeMapCell'), app.indexOf('async function findByteOwners')) + '\ndescribeMapCell')
 	for (const stripeRow of [parityRows[0], parityRows.at(-1)]) {
 		const parity = (await call(lookup + '&sequence=' + stripeRow.sequence + '&column=64')).result
 		assert.equal(parity.kind, 'parity')
 		assert.equal(parity.stripe, stripeRow.stripe)
 		assert.deepEqual(parity.owners.map(owner => owner.path), ['a.bin', 'b.bin'])
+		assert.match(describe(parity), /2 file or record entries/)
 	}
 	const metadata = (await call(lookup + '&sequence=' + row.sequence + '&column=96')).result
 	assert.equal(metadata.field, 'versionAndStripe')
@@ -159,6 +166,70 @@ test('reverse byte lookup follows shared data and parity coverage and rejects st
 	const updated = (await call('/api/tape-map/cell?segment=0&revision=' + refreshed.revision +
 		'&sequence=' + row.sequence + '&column=' + dataColumn)).result
 	assert.deepEqual(updated.owners.map(({ path, state }) => [path, state]), [['b.bin', 'current'], ['a.bin', 'deleted']])
+})
+
+test('opening a directory restores unhighlighted rows and file hover is temporary', async () => {
+	const app = fs.readFileSync(path.join(__dirname, 'web', 'app.js'), 'utf8')
+	const code = app.slice(app.indexOf('function focusTapeMap'), app.indexOf('function jumpToTrace')) +
+		app.slice(app.indexOf('async function browse(after)'), app.indexOf('async function inspectFile'))
+	const nodes = new Map()
+	const element = () => ({
+		children: [], dataset: {}, handlers: {}, value: '',
+		addEventListener(event, callback) { this.handlers[event] = callback },
+		setAttribute() {},
+		append(...nodes) { this.children.push(...nodes) },
+		replaceChildren(...nodes) { this.children = nodes }
+	})
+	const $ = id => { if (!nodes.has(id)) nodes.set(id, element()); return nodes.get(id) }
+	const tapeMap = { hovered: null, trace: null, active: null, results: {} }
+	let timer
+	const context = {
+		$, tapeMap, state: {}, element, run: callback => callback, url: route => route,
+		control: (title, action) => Object.assign(element(), { click: action }),
+		archiveDirectory: () => $('directory').value, value: name => $(name).value,
+		drawPath() {}, mapFileRows() {}, clearFile() { tapeMap.hovered = null },
+		request: async (route, { params }) => params.directory
+			? [{ name: 'example.txt', path: 'folder/example.txt', type: 'file' }]
+			: [{ name: 'folder', path: 'folder', type: 'directory' }],
+		showTapeMap(target = tapeMap.hovered ?? tapeMap.trace) { tapeMap.active = target },
+		clearTimeout() { timer = null }, setTimeout(callback) { timer = callback }
+	}
+	const browse = vm.runInNewContext(code + '\nbrowse', context)
+	await browse()
+	const folder = $('file-results').children[0]
+	folder.handlers.pointerenter()
+	timer()
+	assert.equal(tapeMap.active.path, 'folder')
+	assert.equal(tapeMap.active.directory, true)
+	await folder.children[0].click()
+	assert.equal($('directory').value, 'folder')
+	assert.equal(tapeMap.active, null)
+	const file = $('file-results').children[0]
+	file.handlers.pointerenter()
+	timer()
+	assert.equal(tapeMap.active.path, 'folder/example.txt')
+	assert.equal(tapeMap.active.directory, false)
+	file.handlers.pointerleave()
+	assert.equal(tapeMap.active, null)
+})
+
+test('whole-tape scroll windows return unhighlighted rows at arbitrary physical positions', async context => {
+	const { call, directory } = await workspace(context)
+	const file = path.join(directory, 'scroll.tape')
+	TapeStore.bulkLoad(file, [{ path: 'data.bin', value: Buffer.alloc(24000, 71) }], {
+		pagePacking: false, compressionMethod: 'none', deduplicateBlocks: false
+	})
+	await call('/api/tape/open', { method: 'POST', json: { path: 'scroll.tape' } })
+	const first = (await call('/api/tape-map?rows=192')).result
+	assert.ok(first.totalRows > 192)
+	const scrolled = (await call('/api/tape-map?rows=192&from=201')).result
+	assert.equal(scrolled.rows[0].offset, 201 * 128)
+	assert.equal(scrolled.from, 201)
+	assert.equal(scrolled.totalRows, first.totalRows)
+	assert.ok(scrolled.rows.every(row => row.runs.every(run => !['selected', 'recovery', 'page'].includes(run.kind))))
+	const reset = (await call('/api/tape-map?rows=192&from=0')).result
+	assert.equal(reset.rows[0].offset, 0)
+	assert.deepEqual(reset.rows, first.rows)
 })
 
 test('the library creates, switches and ejects tapes, and protects pending work', async context => {
@@ -248,6 +319,11 @@ test('live repair and compaction report the real parity bytes, replacement offse
 	assert.equal(source.hex, original.subarray(source.row_offset + source.column, source.row_offset + source.column + 32).toString('hex'))
 	assert.equal(target.row_offset, dataRow)
 	assert.equal(target.hex, original.subarray(dataRow, dataRow + 32).toString('hex'))
+	const capture = reconstruction.capture
+	assert.equal(capture.rows.length, 16)
+	assert.ok(capture.owners.some(owner => owner.path === 'file-0.txt'))
+	const capturedSource = capture.rows.find(row => row.offset === source.row_offset)
+	assert.equal(capturedSource.hex.slice(source.column * 2, (source.column + 32) * 2), source.hex)
 	assert.equal(repair.find(event => event.phase === 'repair-durable').repaired_cells, 1)
 	assert.equal(repair.at(-1).result.verified, true)
 	assert.ok(fs.readFileSync(file).equals(original))
@@ -264,9 +340,42 @@ test('live repair and compaction report the real parity bytes, replacement offse
 	const final = fs.readFileSync(file)
 	assert.equal(relocated.destination, reserve.destination)
 	assert.equal(relocated.hex, final.subarray(relocated.destination, relocated.destination + 32).toString('hex'))
+	const range = '/api/tape-map/range?start=' + relocated.destination + '&length=' + relocated.chunk_bytes + '&hash='
+	const moved = (await call(range + relocated.fingerprint)).result
+	assert.equal(moved.rows[0].offset, relocated.destination)
+	assert.deepEqual(moved.rows[0].focus, [0, 128])
+	assert.equal(moved.total, 3)
+	await call(range + '0'.repeat(64), { status: 409 })
 	assert.equal(compact.find(event => event.phase === 'commit-durable').tape_bytes, final.length)
 	assert.equal(compact.at(-1).result.reclaimed_bytes, original.length - final.length)
 	assert.equal((await call('/api/info')).result.tape_bytes, final.length)
+	const traces = [...repair.filter(event => event.type === 'progress'), ...compact]
+	const nodes = new Map()
+	const create = (tag, text) => ({
+		tag, textContent: text, value: 'braille', children: [], style: {}, dataset: {},
+		replaceChildren(...children) { this.children = children },
+		append(...children) { this.children.push(...children) },
+		animate() { return { cancel() {} } }
+	})
+	const document = { getElementById(id) { if (!nodes.has(id)) nodes.set(id, create()); return nodes.get(id) } }
+	const traceScript = fs.readFileSync(path.join(__dirname, 'web', 'maintenance.js'), 'utf8')
+	const view = vm.runInNewContext(traceScript + '\nmakeMaintenanceView', {
+		document, TextDecoder, matchMedia: () => ({ matches: false }), clearInterval, setInterval,
+		fetch: async () => new Response(traces.map(event => JSON.stringify(event)).join('\n') + '\n')
+	})
+	let selected
+	await view(create, String, location => { selected = location }).start('compact', {}, () => 'Done')
+	const seek = phase => nodes.get('trace-seek').oninput({ target: { value: traces.findIndex(event => event.phase === phase) } })
+	seek('repair-group')
+	const input = nodes.get('trace-sources').children[0]
+	assert.equal(input.tag, 'button')
+	input.onclick()
+	assert.equal(JSON.stringify(selected.capture.rows), JSON.stringify(capture.rows))
+	assert.equal(selected.column, source.column)
+	seek('relocate')
+	nodes.get('trace-targets').children[0].onclick()
+	assert.equal(selected.range.start, relocated.destination)
+	assert.equal(selected.range.hash, relocated.fingerprint)
 	await call('/api/put?collection=notes&id=pending', { method: 'POST', json: { document: { value: true } } })
 	await call('/api/maintenance/live', { method: 'POST', json: { operation: 'compact' }, status: 409 })
 	assert.equal(decode((await live('verify')).result).at(-1).result.repairable, true)

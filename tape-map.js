@@ -20,7 +20,7 @@ function tapeRevision(store) {
 	return revision
 }
 
-async function indexOwners(part, isCurrent) {
+function* buildOwnerIndex(part) {
 	const frames = new Map()
 	for (const entry of part.indexEntries) {
 		if (entry.kind !== 'record' || !entry.frameLength) continue
@@ -33,8 +33,7 @@ async function indexOwners(part, isCurrent) {
 	let deadline = performance.now() + 12
 	for (const [start, entries] of [...frames].sort((a, b) => a[0] - b[0])) {
 		if (performance.now() >= deadline) {
-			await yieldToServer()
-			if (!isCurrent()) return null
+			yield
 			deadline = performance.now() + 12
 		}
 		const entry = entries[0]
@@ -50,6 +49,16 @@ async function indexOwners(part, isCurrent) {
 	let end = 0
 	for (const interval of intervals) interval.maxEnd = end = Math.max(end, interval.end)
 	return { intervals, limited: budget.limited }
+}
+
+async function indexOwners(part, isCurrent) {
+	const builder = buildOwnerIndex(part)
+	for (;;) {
+		const step = builder.next()
+		if (step.done) return step.value
+		await yieldToServer()
+		if (!isCurrent()) return null
+	}
 }
 
 const ownerRank = { dependency: 0, frame: 1, reference: 2, page: 3, selected: 4 }
@@ -75,6 +84,32 @@ function queryOwners(index, start, end) {
 	return result
 }
 
+function currentOwners(store, segment, entries) {
+	return [...entries].map(([entry, relation]) => {
+		const current = store._find(entry.path)
+		const state = !current || current.kind === 'tombstone' ? 'deleted'
+			: (current.segment ?? 0) === segment && current.frameOffset === entry.frameOffset ? 'current' : 'older'
+		return { path: entry.path, relation, state }
+	})
+}
+
+function sortOwners(owners) {
+	return [...owners].sort((a, b) => (a.state !== 'current') - (b.state !== 'current') || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+}
+
+function ownershipIndex(part, isCurrent) {
+	let work = reverseIndexes.get(part.indexEntries)
+	if (!work) {
+		const entries = part.indexEntries
+		work = indexOwners(part, isCurrent).then(index => {
+			if (!index && reverseIndexes.get(entries) === work) reverseIndexes.delete(entries)
+			return index
+		})
+		reverseIndexes.set(entries, work)
+	}
+	return work
+}
+
 async function inspectTapeCell(store, { segment, sequence, column, revision, offset }) {
 	store.assertOpen()
 	const snapshot = store.indexEntries
@@ -98,23 +133,9 @@ async function inspectTapeCell(store, { segment, sequence, column, revision, off
 	if (!parity && byte >= indexOffset) return { ...result, kind: 'index', logicalOffset: byte }
 	const start = parity ? groupStart : byte
 	const end = parity ? groupStart + groupBytes : byte + 1
-	const entries = part.indexEntries
-	let work = reverseIndexes.get(entries)
-	if (!work) {
-		work = indexOwners(part, isCurrent)
-		reverseIndexes.set(entries, work)
-	}
-	const index = await work
-	if (!index || !isCurrent()) {
-		if (!index && reverseIndexes.get(entries) === work) reverseIndexes.delete(entries)
-		return { stale: true }
-	}
-	const owners = [...queryOwners(index, start, end)].map(([entry, relation]) => {
-		const current = store._find(entry.path)
-		const state = !current || current.kind === 'tombstone' ? 'deleted'
-			: (current.segment ?? 0) === segment && current.frameOffset === entry.frameOffset ? 'current' : 'older'
-		return { path: entry.path, relation, state }
-	}).sort((a, b) => (a.state !== 'current') - (b.state !== 'current') || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+	const index = await ownershipIndex(part, isCurrent)
+	if (!index || !isCurrent()) return { stale: true }
+	const owners = sortOwners(currentOwners(store, segment, queryOwners(index, start, end)))
 	return { ...result, kind: parity ? 'parity' : 'data', logicalOffset: start, includesIndex: parity && end > indexOffset,
 		owners: owners.slice(offset, offset + OWNERS_PER_PAGE), total: owners.length, limited: index.limited,
 		next: offset + OWNERS_PER_PAGE < owners.length ? offset + OWNERS_PER_PAGE : null }
@@ -183,11 +204,12 @@ function drawRow(part, { segment, sequence, group, stripe, spans }, geometry) {
 		hex: symbols?.toString('hex') ?? null, runs }
 }
 
-function inspectTape(store, { path, directory, after = '', page = 0 } = {}) {
+function inspectTape(store, { path, directory, after = '', page = 0, from, maxRows = GROUPS_PER_PAGE * 16 } = {}) {
 	store.assertOpen()
 	const geometry = TapeStore.rowGeometry()
 	const parts = store.segments || (store.info ? [store] : [])
 	const bySegment = new Map()
+	const groupsPerPage = Math.floor(maxRows / geometry.stripes)
 	const budget = { bytes: 256 * 1024, limited: false }
 	const add = entry => {
 		const segment = entry.segment ?? 0
@@ -213,6 +235,7 @@ function inspectTape(store, { path, directory, after = '', page = 0 } = {}) {
 	let files = 0
 	let nextAfter
 	let groupCount = 0
+	let sharedPage = false
 	if (path !== undefined) {
 		const entry = store.stat(path)
 		if (directory) {
@@ -227,9 +250,10 @@ function inspectTape(store, { path, directory, after = '', page = 0 } = {}) {
 		} else if (entry?.kind === 'record') {
 			add(entry)
 			files = 1
+			sharedPage = entry.pageOffset !== undefined
 		}
-		let groupSkip = page * GROUPS_PER_PAGE
-		let remaining = GROUPS_PER_PAGE
+		let groupSkip = page * groupsPerPage
+		let remaining = groupsPerPage
 		for (const [segment, entries] of [...bySegment].sort((a, b) => a[0] - b[0])) {
 			const part = parts[segment]
 			const spans = [...entries.values()].filter(Boolean)
@@ -248,8 +272,9 @@ function inspectTape(store, { path, directory, after = '', page = 0 } = {}) {
 			}
 		}
 	} else {
-		let remaining = geometry.stripes * GROUPS_PER_PAGE
-		let sequence = page * remaining
+		let remaining = geometry.stripes * groupsPerPage
+		from ??= page * remaining
+		let sequence = from
 		for (const [segment, part] of parts.entries()) {
 			groupCount += part.info.groupCount
 			const count = part.info.groupCount * geometry.stripes
@@ -261,9 +286,101 @@ function inspectTape(store, { path, directory, after = '', page = 0 } = {}) {
 		}
 	}
 	rows.sort((a, b) => a.segment - b.segment || a.sequence - b.sequence)
-	return { path, directory, files, nextAfter, limitedReferences: budget.limited, page, pages: Math.ceil(groupCount / GROUPS_PER_PAGE), groupCount,
+	return { path, directory, files, nextAfter, sharedPage, limitedReferences: budget.limited, page, pages: Math.ceil(groupCount / groupsPerPage), groupCount,
+		from, totalRows: groupCount * geometry.stripes,
 		revision: tapeRevision(store),
 		rowBytes: store.rowLayout.bytes, encoding: store.rowLayout.encoding, rows }
 }
 
-module.exports = { inspectTape, inspectTapeCell }
+const capturedIndexes = new WeakMap()
+
+function captureRepairGroup(store, { segment: number, group }) {
+	const segment = number - 1
+	const part = (store.segments || [store])[segment]
+	const geometry = TapeStore.rowGeometry()
+	const { groupBytes, groupCount, indexOffset } = part.info
+	const start = group * groupBytes
+	const end = Math.min(start + groupBytes, indexOffset)
+	let index = capturedIndexes.get(part.indexEntries)
+	if (!index) {
+		const builder = buildOwnerIndex(part)
+		let step
+		do { step = builder.next() } while (!step.done)
+		index = step.value
+		capturedIndexes.set(part.indexEntries, index)
+	}
+	const owners = sortOwners(currentOwners(store, segment, queryOwners(index, start, end)))
+	const rows = Array.from({ length: geometry.stripes }, (_, stripe) => {
+		const sequence = geometry.rowSequence(group, stripe, groupCount)
+		return drawRow(part, { segment, sequence, group, stripe, spans: [{ start, end, kind: 'selected' }] }, geometry)
+	})
+	return { rows, ...ownerPage(owners, 0), group, segment, encoding: part.rowLayout.encoding, rowBytes: part.rowLayout.bytes }
+}
+
+function ownerPage(owners, offset) {
+	return { owners: owners.slice(offset, offset + OWNERS_PER_PAGE), total: owners.length,
+		next: offset + OWNERS_PER_PAGE < owners.length ? offset + OWNERS_PER_PAGE : null }
+}
+
+function* physicalRows(part, start, end) {
+	const width = part.rowLayout.bytes
+	for (const run of part.rows.runs) {
+		const first = Math.max(0, Math.floor((start - run.offset) / width))
+		const last = Math.min(run.last - run.first, Math.ceil((end - run.offset) / width) - 1)
+		for (let row = first; row <= last; row++) yield { sequence: run.first + row, offset: run.offset + row * width }
+	}
+	for (const [sequence, offset] of part.rows.reordered) if (offset < end && offset + width > start) yield { sequence, offset }
+}
+
+async function inspectTapeRange(store, { start, length, page, maxRows, offset, hash }) {
+	const end = start + length
+	if (end > store.openSize) return { stale: true }
+	if (hash) {
+		const sample = Buffer.alloc(Math.min(length, store.rowLayout.bytes))
+		if (fs.readSync(store.fd, sample, 0, sample.length, start) !== sample.length ||
+			require('node:crypto').createHash('sha256').update(sample).digest('hex') !== hash) return { stale: true }
+	}
+	const snapshot = store.indexEntries
+	const isCurrent = () => !store.closed && store.indexEntries === snapshot
+	const geometry = TapeStore.rowGeometry()
+	const rows = []
+	const owners = new Map()
+	const parts = store.segments || [store]
+	for (const [segment, part] of parts.entries()) {
+		if (!part.info || part.start >= end || part.end <= start) continue
+		const index = await ownershipIndex(part, isCurrent)
+		if (!index || !isCurrent()) return { stale: true }
+		const { groupBytes, groupCount, rowDataBytes, redundant } = part.info
+		const chars = part.rowLayout.newlineOffset / 128
+		const entries = new Map()
+		const coveredGroups = new Set()
+		for (const row of physicalRows(part, start, end)) {
+			const { group, stripe } = geometry.rowPosition(row.sequence, groupCount)
+			const first = Math.max(0, Math.floor((start - row.offset) / chars))
+			const last = Math.min(128, Math.ceil((end - row.offset) / chars))
+			const logical = group * groupBytes + stripe * rowDataBytes
+			const parity = redundant && first < 96 && last > rowDataBytes
+			const impactStart = parity ? group * groupBytes : logical + first
+			const impactEnd = parity ? (group + 1) * groupBytes : logical + Math.min(last, rowDataBytes)
+			if (impactEnd > impactStart && !coveredGroups.has(group)) {
+				for (const [entry, relation] of queryOwners(index, impactStart, impactEnd)) {
+					if (!entries.has(entry) || ownerRank[relation] > ownerRank[entries.get(entry)]) entries.set(entry, relation)
+				}
+				if (parity) coveredGroups.add(group)
+			}
+			rows.push({ part, segment, sequence: row.sequence, offset: row.offset, group, stripe, first, last })
+		}
+		for (const owner of currentOwners(store, segment, entries)) {
+			const prior = owners.get(owner.path)
+			if (!prior || owner.state === 'current' || prior.state === 'deleted') owners.set(owner.path, owner)
+		}
+	}
+	rows.sort((a, b) => a.offset - b.offset)
+	const visible = rows.slice(page * maxRows, (page + 1) * maxRows).map(({ part, first, last, ...row }) => ({
+		...drawRow(part, { ...row, spans: [] }, geometry), focus: [first, last]
+	}))
+	return { ...ownerPage(sortOwners(owners.values()), offset), rows: visible, page, pages: Math.ceil(rows.length / maxRows),
+		start, length, revision: tapeRevision(store), encoding: store.rowLayout.encoding, rowBytes: store.rowLayout.bytes }
+}
+
+module.exports = { inspectTape, inspectTapeCell, inspectTapeRange, captureRepairGroup }

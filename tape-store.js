@@ -2050,7 +2050,8 @@ class TapeStore {
 			const chunk = image.subarray(offset, offset + 64 * 1024)
 			writeAll(this.fd, chunk, start + offset)
 			progress?.({ phase: 'relocate', bytes: offset + chunk.length, total: image.length,
-				...(trace && { journal_offset: transaction.start, destination: start + offset, chunk_bytes: chunk.length, hex: chunk.subarray(0, 32).toString('hex') }) })
+				...(trace && { journal_offset: transaction.start, destination: start + offset, chunk_bytes: chunk.length,
+					fingerprint: sha256(chunk.subarray(0, this.rowLayout.bytes)), hex: chunk.subarray(0, 32).toString('hex') }) })
 		}
 		fs.fsyncSync(this.fd)
 		if (regionDigest(this.fd, start, start + image.length) !== sha256(image)) throw new Error('maintenance destination failed verification')
