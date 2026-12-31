@@ -177,7 +177,7 @@ class TapeDB {
 		try {
 			for (const [key, entry] of changes) {
 				if (entry.deleted) this.store.delete(key)
-				else this.store.add({ path: key, value: entry.value, contentType: entry.contentType })
+				else this.store.add({ path: key, id: entry.id, value: entry.value, contentType: entry.contentType })
 			}
 			result = this.store.commit()
 		} catch (error) {
@@ -478,6 +478,21 @@ class TapeDB {
 
 	getFile(path) { return this._get(archivePath(path)) }
 
+	openFile(path) {
+		const key = archivePath(path)
+		if (!this.pending.has(key)) return this.store.openFile(key)
+		const record = this._get(key)
+		return record ? this.store._fileView({ ...record, rawLength: record.data.length }) : null
+	}
+
+	async writeFile(path, source, options) {
+		const key = archivePath(path)
+		if (this.store.readOnly) throw new TapeDBError('database is read-only', 403)
+		const commit = await this.store.writeFile(key, source, options)
+		this._removeDraft(key)
+		return { files: 1, bytes: commit.raw_bytes, commit }
+	}
+
 	fileMap(path, options = {}) {
 		const { inspectTape } = require('./tape-map')
 		const key = path === undefined ? undefined : archivePath(path)
@@ -488,15 +503,18 @@ class TapeDB {
 	}
 
 	fileMapDecoded(path, { page, maxRows }) {
-		const record = this.store.get(archivePath(path))
+		const record = this.store.openFile(archivePath(path))
 		if (!record) return null
 		const rows = []
 		const pageBytes = maxRows * 128
 		const start = page * pageBytes
-		const end = Math.min(record.data.length, start + pageBytes)
-		for (let offset = start; offset < end; offset += 128)
-			rows.push({ offset, hex: record.data.subarray(offset, Math.min(offset + 128, end)).toString('hex') })
-		return { path: record.path, decoded: true, bytes: record.data.length, rows, page, pages: Math.ceil(record.data.length / pageBytes) }
+		const end = Math.min(record.rawLength, start + pageBytes)
+		if (start < end) {
+			const data = Buffer.concat([...record.read(start, end)], end - start)
+			for (let offset = 0; offset < data.length; offset += 128)
+				rows.push({ offset: start + offset, hex: data.subarray(offset, offset + 128).toString('hex') })
+		}
+		return { path: record.path, decoded: true, bytes: record.rawLength, rows, page, pages: Math.ceil(record.rawLength / pageBytes) }
 	}
 
 	fileMapRange(options) {
@@ -554,13 +572,13 @@ class TapeDB {
 	moveFile(from, to) {
 		from = archivePath(from)
 		to = archivePath(to)
-		const source = this.store.get(from)
+		const source = this.store.stat(from)?.kind === 'record' ? this.store._getRecord(from) : null
 		if (!source) throw new TapeDBError('file not found', 404)
 		if (from === to) return { path: to, changed: 0 }
 		const target = this.store.stat(to)
 		if (target && target.kind !== 'tombstone' || this.pending.has(from) || this.pending.has(to)) throw new TapeDBError('destination exists or a path has a staged change', 409)
 		return { path: to, commit: this._commitChanges(new Map([[from, { deleted: true }],
-			[to, { value: source.data, contentType: source.contentType }]])) }
+			[to, { value: source.data, id: this.store._fileManifest(source) ? source.id : undefined, contentType: source.contentType }]])) }
 	}
 
 	listFiles(directory = '', { after, limit = 100 } = {}) {

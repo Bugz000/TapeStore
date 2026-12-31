@@ -184,6 +184,7 @@ test('large files upload individually with byte progress before the file is comm
 			const response = await call('/api/file?' + params, {
 				method: 'PUT', body: batch.file, headers: { 'X-TapeStore-Mount': id }
 			})
+			assert.equal(response.result.commit.chunked, true)
 			progress(null)
 			return response.result
 		},
@@ -202,6 +203,37 @@ test('large files upload individually with byte progress before the file is comm
 	const downloaded = await fetch(origin + '/api/file?path=runtime/large.dll')
 	assert.equal(downloaded.status, 200)
 	assert.ok(Buffer.from(await downloaded.arrayBuffer()).equals(bytes))
+})
+
+test('file metadata and HTTP range offsets can address bytes beyond 14 GiB without a giant fixture', async context => {
+	const { call, directory } = await workspace(context)
+	const start = 14 * 1024 ** 3
+	const tail = 'TAIL'
+	const chunkBytes = 16 * 1024 ** 2
+	const index = start / chunkBytes
+	const digest = require('node:crypto').createHash('sha256').update(tail).digest('hex')
+	const id = 'a'.repeat(32)
+	const manifest = { id, size: start + tail.length, chunkBytes, digests: [...Array(index).fill('0'.repeat(64)), digest],
+		sha256: '1'.repeat(64), contentType: 'application/zip' }
+	TapeStore.bulkLoad(path.join(directory, 'sparse-address-test.tape'), [
+		{ path: `@tapestore/chunks/v1/${id}/${index.toString(36)}`, id: 'TapeStore file chunk v1', value: Buffer.from(tail) },
+		{ path: 'large.zip', id: 'TapeStore chunked file v1', contentType: 'application/vnd.tapestore.chunked-file+json', value: manifest }
+	])
+	await call('/api/tape/open', { method: 'POST', json: { path: 'sparse-address-test.tape' } })
+	const route = '/api/file?path=large.zip'
+	const head = await call(route, { method: 'HEAD' })
+	assert.equal(head.headers.get('Content-Length'), String(start + tail.length))
+	const range = await call(route, { headers: { Range: `bytes=${start}-` }, status: 206 })
+	assert.equal(range.result, tail)
+	assert.equal(range.headers.get('Content-Range'), `bytes ${start}-${start + tail.length - 1}/${start + tail.length}`)
+	const decoded = await call('/api/tape-map?path=large.zip&lens=decoded&rows=16&page=' + start / 2048)
+	assert.deepEqual(decoded.result.rows, [{ offset: start, hex: Buffer.from(tail).toString('hex') }])
+	const audit = (await call('/api/verify', { method: 'POST' })).result
+	assert.equal(audit.repairable, false)
+	assert.deepEqual(audit.unreadable_files, [{ path: 'large.zip', reason: 'file chunk 0 is missing or damaged' }])
+	await call('/api/move-file?path=large.zip', { method: 'POST', json: { destination: 'archive/large.zip' } })
+	await call(route, { status: 404 })
+	assert.equal((await call('/api/file?path=archive/large.zip', { headers: { Range: `bytes=${start}-` }, status: 206 })).result, tail)
 })
 
 test('multipart uploads accept payloads above 32 MiB and more than 128 files', async context => {

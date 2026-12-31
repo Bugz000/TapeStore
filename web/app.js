@@ -73,7 +73,10 @@ function run(action) {
 }
 
 const on = (id, action, event = 'click') => $(id).addEventListener(event, run(action))
-const fileSize = bytes => bytes < 1024 ? bytes.toLocaleString() + ' B' : (bytes / 1024 ** (bytes < 1024 ** 2 ? 1 : 2)).toLocaleString(undefined, { maximumFractionDigits: 1 }) + (bytes < 1024 ** 2 ? ' KiB' : ' MiB')
+function fileSize(bytes) {
+	const exponent = bytes >= 1024 ** 3 ? 3 : bytes >= 1024 ** 2 ? 2 : bytes >= 1024 ? 1 : 0
+	return (bytes / 1024 ** exponent).toLocaleString(undefined, { maximumFractionDigits: 1 }) + ' ' + ['B', 'KiB', 'MiB', 'GiB'][exponent]
+}
 const maintenanceView = makeMaintenanceView(element, fileSize, jumpToTrace)
 const archiveDirectory = () => $('directory').value.replace(/\\/g, '/').replace(/\/+$/, '')
 let uploadsNeedRefresh = false

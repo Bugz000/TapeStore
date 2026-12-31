@@ -75,10 +75,12 @@ async function tui(db) {
 	const lines = createInterface({ input, output: process.stdout, terminal: Boolean(input.isTTY) })
 	let collection = db.collections()[0] || 'notes'
 	let interrupted = false
+	let transfer
 	const prompt = () => { if (input.isTTY) { lines.setPrompt(`tape:${collection}${db.pending.size ? '*' : ''}> `); lines.prompt() } }
 	const interrupt = () => {
 		interrupted = true
 		process.exitCode = 130
+		transfer?.abort()
 		if (input.isTTY) process.stdout.write('\n')
 		lines.close()
 		if (!input.isTTY) input.destroy()
@@ -121,14 +123,27 @@ async function tui(db) {
 				case 'files': print(db.listFiles(rest)); break
 				case 'upload': {
 					const [path, local] = parse(rest)
-					print(db.storeFiles([{ path, data: fs.readFileSync(local) }]))
+					const size = fs.statSync(local).size
+					transfer = new AbortController()
+					const source = fs.createReadStream(local, { signal: transfer.signal })
+					try { print(await db.writeFile(path, source, { size })) }
+					finally { source.destroy(); transfer = null }
 					break
 				}
 				case 'download': {
 					const [path, local] = parse(rest)
-					const file = db.getFile(path)
+					const file = db.openFile(path)
 					if (!file) throw new Error('file not found')
-					fs.writeFileSync(local, file.data, { flag: 'wx' })
+					const fd = fs.openSync(local, 'wx')
+					transfer = new AbortController()
+					let complete = false
+					try {
+						await pipeline(Readable.from(file.read()), fs.createWriteStream(local, { fd }), { signal: transfer.signal })
+						complete = true
+					} finally {
+						transfer = null
+						if (!complete) await fs.promises.rm(local, { force: true })
+					}
 					break
 				}
 				case 'delete-file': print(db.removeFile(rest)); break

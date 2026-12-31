@@ -2,6 +2,8 @@
 
 const fs = require('node:fs')
 const path = require('node:path')
+const { Readable } = require('node:stream')
+const { pipeline } = require('node:stream/promises')
 const { TapeStore } = require('./tape-store')
 
 const HELP = `Usage: node tape-cli.js <command> <tape> [arguments]
@@ -96,9 +98,9 @@ async function run([command, file, ...args]) {
 				break
 			case 'get': {
 				requireArgs(args, 1)
-				const record = store.get(args[0])
+				const record = store.openFile(args[0])
 				if (!record) throw new Error('path not found or deleted')
-				process.stdout.write(record.data)
+				await pipeline(Readable.from(record.read()), process.stdout, { end: false })
 				break
 			}
 			case 'extract':
@@ -107,8 +109,10 @@ async function run([command, file, ...args]) {
 				break
 			case 'put':
 				requireArgs(args, 2)
-				store.add({ path: args[0], value: fs.readFileSync(args[1]) })
-				json(store.commit())
+				const size = fs.statSync(args[1]).size
+				const source = fs.createReadStream(args[1])
+				try { json(await store.writeFile(args[0], source, { size })) }
+				finally { source.destroy() }
 				break
 			case 'append': {
 				requireArgs(args, 1)
@@ -129,10 +133,10 @@ async function run([command, file, ...args]) {
 				break
 			case 'mv': {
 				requireArgs(args, 2)
-				const record = store.get(args[0])
+				const record = store.stat(args[0])?.kind === 'record' ? store._getRecord(args[0]) : null
 				if (!record) throw new Error('source path not found')
 				if (record.path === args[1].replace(/\\/g, '/')) break
-				if (store.get(args[1])) throw new Error('destination already exists')
+				if (store.stat(args[1])?.kind === 'record') throw new Error('destination already exists')
 				store.delete(record.path, record.id)
 				store.add({ path: args[1], value: record.data, contentType: record.contentType, id: record.id === record.path ? undefined : record.id })
 				json(store.commit())

@@ -77,8 +77,8 @@ function byteRange(header, size) {
 	return start <= end ? { start, end } : null
 }
 
-function sendFile(request, response, file, type, download = false) {
-	const { data } = file
+async function sendFile(request, response, file, type, download = false) {
+	const { data, rawLength: size } = file
 	const etag = '"' + (file.payloadSha256 ?? createHash('sha256').update(data).digest('hex')) + '"'
 	const headers = request.headers
 	response.setHeader('ETag', etag)
@@ -92,16 +92,19 @@ function sendFile(request, response, file, type, download = false) {
 		return response.end()
 	}
 	const head = request.method === 'HEAD'
-	const range = !head && (!headers['if-range'] || headers['if-range'] === etag) ? byteRange(headers.range, data.length) : undefined
+	const range = !head && (!headers['if-range'] || headers['if-range'] === etag) ? byteRange(headers.range, size) : undefined
 	if (range === null) {
-		response.writeHead(416, { 'Content-Range': `bytes */${data.length}` })
+		response.writeHead(416, { 'Content-Range': `bytes */${size}` })
 		return response.end()
 	}
-	const payload = range ? data.subarray(range.start, range.end + 1) : data
-	if (range) response.setHeader('Content-Range', `bytes ${range.start}-${range.end}/${data.length}`)
+	const start = range?.start ?? 0
+	const end = range ? range.end + 1 : size
+	if (range) response.setHeader('Content-Range', `bytes ${range.start}-${range.end}/${size}`)
 	if (download) response.setHeader('Content-Disposition', downloadDisposition(path.posix.basename(file.path)))
-	response.writeHead(range ? 206 : 200, { 'Content-Type': type, 'Content-Length': payload.length })
-	return response.end(head ? undefined : payload)
+	response.writeHead(range ? 206 : 200, { 'Content-Type': type, 'Content-Length': end - start })
+	if (head) return response.end()
+	if (data) return response.end(data.subarray(start, end))
+	await pipeline(Readable.from(file.read(start, end)), response)
 }
 
 function previewType(data) {
@@ -119,17 +122,22 @@ function previewType(data) {
 	return null
 }
 
+function filePrefix(file, limit) {
+	const end = Math.min(file.rawLength, limit)
+	return file.data?.subarray(0, end) ?? Buffer.concat([...file.read(0, end)], end)
+}
+
 function filePreview(file) {
-	const { data } = file
-	const result = { path: file.path, bytes: data.length }
+	const limit = 64 * 1024
+	const data = filePrefix(file, limit)
+	const result = { path: file.path, bytes: file.rawLength }
 	const media = previewType(data)
 	if (media) return { ...result, type: media }
-	const limit = 64 * 1024
-	let sample = data.subarray(0, limit)
-	for (let i = 0; data.length > limit && i < 3 && !isUtf8(sample); i++) sample = sample.subarray(0, -1)
+	let sample = data
+	for (let i = 0; file.rawLength > limit && i < 3 && !isUtf8(sample); i++) sample = sample.subarray(0, -1)
 	if (isUtf8(sample)) {
 		const text = sample.toString('utf8')
-		if (!/[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(text)) return { ...result, type: 'text/plain', text, truncated: sample.length < data.length }
+		if (!/[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(text)) return { ...result, type: 'text/plain', text, truncated: sample.length < file.rawLength }
 	}
 	return { ...result, type: 'application/octet-stream', hex: data.subarray(0, 256).toString('hex') }
 }
@@ -203,18 +211,21 @@ async function route(db, request, response, url) {
 		case 'POST /api/import': return send(response, await db.importJSONL(collection, Readable.from([await body(request, IMPORT_LIMIT)])))
 		case 'GET /api/files': return send(response, db.listFiles(get('directory') || '', { after: get('after'), limit: Math.max(1, Math.min(1000, Number(get('limit')) || 200)) }))
 		case 'GET /api/search-files': return send(response, db.searchFiles(get('query'), { directory: get('directory'), after: get('after') }))
-		case 'GET /api/file-preview': return send(response, filePreview(requireRow(db.getFile(get('path')))))
+		case 'GET /api/file-preview': return send(response, filePreview(requireRow(db.openFile(get('path')))))
 		case 'HEAD /api/file-inline':
 		case 'GET /api/file-inline': {
-			const file = requireRow(db.getFile(get('path')))
-			const type = previewType(file.data)
+			const file = requireRow(db.openFile(get('path')))
+			const type = previewType(filePrefix(file, 16))
 			if (!type || !/^(image|audio|video)\//.test(type)) throw new TapeDBError('this file has no inline media preview', 415)
 			return sendFile(request, response, file, type)
 		}
 		case 'HEAD /api/file':
-		case 'GET /api/file': return sendFile(request, response, requireRow(db.getFile(get('path'))), 'application/octet-stream', true)
+		case 'GET /api/file': return sendFile(request, response, requireRow(db.openFile(get('path'))), 'application/octet-stream', true)
 		case 'POST /api/file': return send(response, db.putFile(get('path'), await body(request, db.availableFileDraftBytes(get('path')))), 201)
-		case 'PUT /api/file': return send(response, db.storeFiles([{ path: get('path'), data: await body(request) }]))
+		case 'PUT /api/file': {
+			const length = request.headers['content-length']
+			return send(response, await db.writeFile(get('path'), request, { size: length === undefined ? undefined : Number(length) }))
+		}
 		case 'POST /api/upload': return send(response, db.storeFiles(await upload(request)), 201)
 		case 'POST /api/move-file': return send(response, db.moveFile(get('path'), (await jsonBody(request)).destination))
 		case 'DELETE /api/file': return send(response, db.removeFile(get('path')))

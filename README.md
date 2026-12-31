@@ -159,9 +159,11 @@ Press Ctrl+C in the TUI to exit and discard unflushed changes.
 
 In the browser, **Save record**, **Merge fields**, **Delete record**, and file uploads commit their changes directly. Unrelated staged records stay staged. For a native table, use the JSON filter, ID prefix, sort, aggregation, and session equality index controls. Use directory packing for empty directories and complete directory extraction.
 
-In **Files**, select another folder or batch of files while an upload is running. Selections queue in order and keep the tape and directory you chose for each one. Folder uploads preserve relative paths. The Uploads panel tracks bytes sent and files committed to tape. The queue continues if a job fails. Large files transfer individually, with capacity governed by available memory and disk space and the tape format’s 32-bit record lengths.
+In **Files**, select another folder or batch of files while an upload is running. Selections queue in order and keep the tape and directory you chose for each one. Folder uploads preserve relative paths. The Uploads panel tracks bytes sent and files committed to tape. The queue continues if a job fails. Individual files can exceed 4 GiB. TapeStore uploads and downloads those files in bounded chunks while showing them as a single file with their original name.
 
 Downloads support byte ranges for resuming transfers. The browser can seek within supported audio and video in the file preview.
+
+Use **Upload files** or the streaming `put` command for very large files. For example, `node tape-cli.js put records.tape backups/export.zip ./export.zip` archives one ZIP, and `node tape-cli.js extract records.tape ./restored` restores it. A nearly incompressible 14 GB ZIP uses approximately 28 GB on a binary tape with default recovery enabled, plus bounded temporary space while writing.
 
 The Windows GUI provides lookup, filtering, direct editing and deletion, and staged writes. Its archive tab packs and extracts directories, uploads and downloads files, deletes files, previews Braille or hex, verifies, repairs, and compacts. It runs its own local backend and can open the full Web workspace on that same backend. The native script requires Windows PowerShell with WinForms.
 
@@ -190,7 +192,7 @@ The server listens on loopback for one local user. Write requests under `/api/` 
 | `GET /api/search-files`, `/api/file-preview`, `/api/file-inline` | Search files or inspect a file at `path`. Inline playback is available for recognized passive media formats. |
 | `HEAD /api/file`, `HEAD /api/file-inline` | Return the file's length, type, range support, and content ETag without a body. Both `GET` routes accept single `Range: bytes=…` requests. Send `If-Range` with the ETag to resume only when the bytes still match. |
 | `POST /api/upload`, `/api/move-file`; `DELETE /api/file` | Commit uploads, moves, or deletions. Upload uses multipart parts `paths` (JSON array) and matching `files`. Set the optional `X-TapeStore-Mount` header to the `mountId` from `/api/info` to require the same tape mount. |
-| `PUT /api/file` | Commit a raw-byte upload at `path` immediately. Also supports `X-TapeStore-Mount`. |
+| `PUT /api/file` | Stream a raw-byte upload at `path` and publish it after the final chunk commits. Use this route for large files. Also supports `X-TapeStore-Mount`. |
 | `GET`, `POST`, `DELETE /api/sqlite` | List SQLite tables and page or edit rows. The browser docs give the key, revision, and value formats. |
 | `GET /api/preview` | First 1–200 rows, using `format=braille` or `format=hex`. |
 | `GET /api/tape-map` | Row bytes and annotated column spans. Use `from` for a zero-based position in whole-tape physical order. Optional `path` selects a file, with `directory=true` for a folder. Use `lens=decoded` for exact file bytes. |
@@ -299,4 +301,12 @@ V9 binary tapes already use the current protocol and carrier. For UTF-8 and UTF-
 
 Opening a single aligned segment up to 8 MiB can read it in one pass and prepare up to 192 indexed text pages, with an 8 MiB decoded-page budget. This trades some open time for faster subsequent random lookups. Larger tapes and multi-segment tapes load pages on demand and retain up to eight decoded pages per active segment. Set `prefetchPages: false` on `TapeStore.open()` to open without read-ahead or page preparation. Full verification reads the tape and checks parity independently of the lookup cache.
 
-An HTTP byte range reduces the bytes sent to the client. TapeStore decodes and verifies the complete record before serving the range. Standalone frames larger than the block cache skip eager cache population, and referenced blocks are still loaded on demand.
+An HTTP byte range reduces the bytes sent to the client. TapeStore verifies each record it reads before sending its bytes. Standalone frames larger than the block cache skip eager cache population, and referenced blocks are still loaded on demand.
+
+#### Large-file storage
+
+`await store.writeFile(path, readable, { size })` accepts a Node readable or an iterable of byte buffers. `store.openFile(path)` returns metadata and a synchronous `read(start, end)` iterator over a half-open byte range. Use it for large reads. `store.get(path)` remains the buffer-returning API for smaller records.
+
+Streaming writes store files above 16 MiB as ordinary V9 records with a compact manifest. The manifest records the logical length, the whole-file SHA-256, and the digest of every chunk. Downloads seek directly to the relevant chunk positions and verify those chunks. New code reads tapes written by the deployed V9 release. Readers need large-file support to open files written through this extension.
+
+Chunks receive the tape’s existing parity policy. An upload publishes its filename only after all chunks are written. A temporary upload journal beside the tape lets a writable reopen undo an interrupted transfer. Archive deletion and replacement retire the old chunks. Use `PUT /api/file` for streamed API uploads. Multipart batches and the `pack` and `append` CLI paths still buffer their inputs.
