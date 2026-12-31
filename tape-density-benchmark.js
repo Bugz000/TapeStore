@@ -76,14 +76,15 @@ const modes = [
 	{ name: 'directory-utf8-no-columns', options: { jsonColumnPages: false } },
 	{ name: 'compact-utf8', options: {} },
 	{ name: 'directory-utf8-48', options: { pageRecords: 48 } },
-	{ name: 'compact-utf16le', options: {} }
+	{ name: 'compact-utf16le', options: { compressionLevel: 4 }, canonical: true },
+	{ name: 'default-utf16le', options: {}, canonical: true }
 ]
 
-function bench(workload, records, { name, options }, redundancy) {
+function bench(workload, records, { name, options, canonical }, redundancy) {
 	const suffix = redundancy ? 'parity' : 'checksums'
 	const target = path.join(out, `${workload}-${name}-${suffix}.tape`)
 	fs.rmSync(target, { force: true })
-	const Engine = name.endsWith('utf16le') ? TapeStore : LegacyTapeStore
+	const Engine = canonical ? TapeStore : LegacyTapeStore
 	const pack = timed(() => Engine.bulkLoad(target, records, { ...options, redundancy, maxTapeBytes: 52_000_000 }))
 	const open = timed(() => TapeStore.open(target, { readOnly: true }))
 	const store = open.result
@@ -133,7 +134,7 @@ for (const [workload, records] of input) {
 		}
 	}
 }
-const checked = path.join(out, 'audit-shaped-compact-utf16le-parity.tape')
+const checked = path.join(out, 'audit-shaped-default-utf16le-parity.tape')
 const damaged = path.join(out, 'audit-shaped-utf16le-missing-row.tape')
 fs.writeFileSync(damaged, fs.readFileSync(checked).subarray(258))
 const recovery = TapeStore.open(damaged, { readOnly: true, prefetchPages: false })

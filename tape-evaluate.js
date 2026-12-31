@@ -357,7 +357,7 @@ const variants = [
 	{ name: 'deflate-dictionary-fast', options: { compressionMethod: 'deflate', compressionLevel: 1, pagePacking: false } },
 	{ name: 'brotli-dictionary-dense', options: { compressionMethod: 'brotli', compressionLevel: 8, pagePacking: false } },
 	{ name: 'paged-text', options: {} },
-	{ name: 'paged-text-dense', options: { compressionLevel: 6 } },
+	{ name: 'paged-text-quality4', options: { compressionLevel: 4 } },
 	{ name: 'paged-text-small', options: { pageRecords: 12 } },
 	{ name: 'paged-deflate', options: { compressionMethod: 'deflate' } }
 ]
@@ -401,7 +401,7 @@ const modeLabel = {
 	'deflate-dictionary-fast': 'Tape / fast Deflate + dictionary',
 	'brotli-dictionary-dense': 'Tape / dense Brotli + dictionary',
 	'paged-text': 'Tape / text pages (default)',
-	'paged-text-dense': 'Tape / denser text pages',
+	'paged-text-quality4': 'Tape / text pages at Brotli 4',
 	'paged-text-small': 'Tape / smaller text pages',
 	'paged-deflate': 'Tape / Deflate text pages'
 }

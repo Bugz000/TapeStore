@@ -20,7 +20,7 @@ const inventoryOnly = process.argv.includes('--inventory-only')
 const maxArgument = process.argv.find(function (value) { return value.startsWith('--max-records=') })
 const maxRecords = maxArgument ? Math.max(1, Number(maxArgument.slice('--max-records='.length)) || 1) : DEFAULT_BENCHMARK_RECORDS
 const compressionArgument = process.argv.find(function (value) { return value.startsWith('--compression-level=') })
-const compressionLevel = compressionArgument ? Math.max(1, Math.min(9, Number(compressionArgument.slice('--compression-level='.length)) || 9)) : 9
+const compressionLevel = compressionArgument ? Math.max(1, Math.min(9, Number(compressionArgument.slice('--compression-level='.length)) || 9)) : undefined
 const methodArgument = process.argv.find(function (value) { return value.startsWith('--compression-method=') })
 const compressionMethod = methodArgument ? methodArgument.slice('--compression-method='.length) : 'brotli'
 const reportArgument = process.argv.find(function (value) { return value.startsWith('--report=') })
@@ -154,8 +154,8 @@ async function run() {
 		format: 'Headerless Braille Tape v' + tape.formatVersion,
 		tape_path: tapePath,
 		benchmark_limits: { max_tape_bytes: MAX_BENCHMARK_TAPE_BYTES, max_records: maxRecords },
-		compression_level: compressionLevel,
-		compression_method: compressionMethod,
+		compression_level: packResult?.compression_level ?? null,
+		compression_method: packResult?.compression_method ?? null,
 		inventory: inventoryResult,
 		pack: packResult,
 		tape_bytes: fs.statSync(tapePath).size,

@@ -72,8 +72,8 @@ function shuffled(records, limit) {
 const variants = [
 	['Default', {}], ['Deflate 1', { compressionMethod: 'deflate', compressionLevel: 1 }],
 	['Deflate 6', { compressionMethod: 'deflate', compressionLevel: 6 }], ['Deflate 9', { compressionMethod: 'deflate', compressionLevel: 9 }],
-	['Brotli 1', { compressionLevel: 1 }], ['Brotli 6', { compressionLevel: 6 }], ['Brotli 8', { compressionLevel: 8 }],
-	['Best of both 4', { compressionMethod: 'best' }], ['Best of both 7', { compressionMethod: 'best', compressionLevel: 7 }],
+	['Brotli 1', { compressionLevel: 1 }], ['Brotli 4', { compressionLevel: 4 }], ['Brotli 8', { compressionLevel: 8 }],
+	['Best of both 4', { compressionMethod: 'best', compressionLevel: 4 }], ['Best of both 7', { compressionMethod: 'best', compressionLevel: 7 }],
 	['Pages of 8', { pageRecords: 8 }], ['Pages of 12', { pageRecords: 12 }], ['Pages of 48', { pageRecords: 48 }],
 	['JSON columns off', { jsonColumnPages: false }], ['Binary hex off', { binaryHexPages: false }],
 	['No page paths', { pagePathReferences: false }], ['Standalone dictionary', { pagePacking: false, compressionMethod: 'deflate' }],
@@ -106,9 +106,10 @@ function tape(mode, options, records, sample) {
 		assert(verify.result.repairable)
 		if (sample) fs.copyFileSync(target, path.join(scratch, 'matrix-sample.tape'))
 		return { mode, protection: pack.result.redundancy, row_bytes: pack.result.row_bytes, bytes: pack.result.tape_bytes,
+			compression_method: pack.result.compression_method ?? 'brotli', compression_level: pack.result.compression_level ?? 4,
 			packed_bytes: store.info.sourceLength,
 			pack_ms: pack.ms, open_ms: open.ms, scan_ms: scan.ms, seek_count: seekOrder.length,
-			seek_ms: seek.ms, seek_p95_ms: latency[Math.ceil(latency.length * .95) - 1], verify_ms: verify.ms,
+			seek_ms: seek.ms, open_seek_ms: open.ms + seek.ms, seek_p95_ms: latency[Math.ceil(latency.length * .95) - 1], verify_ms: verify.ms,
 			duplicate_records: pack.result.duplicate_records ?? 0, delta_records: pack.result.delta_records ?? 0, physical_accounting: pack.result.physical_accounting,
 			max_rss_kib: process.resourceUsage().maxRSS }
 	} finally { store.close(false); fs.rmSync(target, { force: true }) }
@@ -149,11 +150,11 @@ function framed(records, kind, compress, decompress) {
 	} finally { fs.rmSync(archive, { force: true }) }
 }
 
-function maintenance(records) {
+function maintenance(records, quality) {
 	const target = path.join(scratch, 'maintenance.tape')
 	fs.rmSync(target, { force: true })
 	TapeStore.bulkLoad(target, [])
-	const store = TapeStore.open(target)
+	const store = TapeStore.open(target, { compressionLevel: quality })
 	const input = records.slice(0, 400)
 	try {
 		const append = measure(() => {
@@ -165,7 +166,7 @@ function maintenance(records) {
 		const first = input[0]
 		store.delete('b0/' + first.path)
 		store.commit()
-		store.queueMaintenance({ pageRecords: 48 })
+		store.queueMaintenance({ pageRecords: 48, compressionLevel: quality })
 		const original = fs.readFileSync(target)
 		const damage = Buffer.from(original)
 		damage[store.segments[1].start + 258] ^= 1
@@ -176,18 +177,48 @@ function maintenance(records) {
 		assert.equal(store.get('b0/' + first.path), null)
 		assert(store.get('b3/' + first.path).data.equals(first.value))
 		assert(store.verify().repairable)
-		return { mode: 'Deferred maintenance after 4 append batches', protection: 'reed-solomon', bytes: store.openSize, before_bytes: original.length,
+		return { mode: 'Deferred maintenance after 4 append batches', compression_level: quality, protection: 'reed-solomon', bytes: store.openSize, before_bytes: original.length,
 			append_ms: append.ms, compact_ms: optimized.ms, reclaimed_bytes: optimized.result.reclaimed_bytes,
 			repaired_rows: optimized.result.repaired_rows, duplicate_records: optimized.result.duplicate_records,
 			temporary_tape_growth: optimized.result.temporary_tape_growth, workspace_bytes: optimized.result.workspace_bytes }
 	} finally { store.close(false); fs.rmSync(target, { force: true }) }
 }
 
+const qualityMetrics = [['bytes', 'Tape bytes'], ['packed_bytes', 'Packed bytes'], ['pack_ms', 'Pack ms'],
+	['scan_ms', 'Scan ms'], ['open_seek_ms', 'Open + shuffled ms'], ['seek_p95_ms', 'Lookup p95 ms'], ['verify_ms', 'Verify ms']]
+
+function compareQuality(cases) {
+	const pairs = []
+	const repeats = 3
+	for (const [workload, , records] of cases) {
+		if (!records.length) continue
+		const runs = { 4: [], 6: [] }
+		for (let i = 0; i < repeats; i++) {
+			for (const level of i % 2 ? [6, 4] : [4, 6]) runs[level].push(tape(`Brotli ${level}`, { compressionLevel: level }, records, false))
+		}
+		const medians = [4, 6].map(level => Object.fromEntries(qualityMetrics.map(([key]) => {
+			const values = runs[level].map(result => result[key]).sort((a, b) => a - b)
+			return [key, values[Math.floor(values.length / 2)]]
+		})))
+		pairs.push({ workload, records: records.length, previous: medians[0], current: medians[1] })
+		console.log(`${workload}: quality 4 and 6 paired over ${repeats} runs per quality`)
+	}
+	return { repeats, pairs }
+}
+
+function qualityTsv({ pairs }) {
+	const fields = ['workload', 'files', 'quality', ...qualityMetrics.map(([key]) => key)]
+	const rows = pairs.flatMap(pair => [[4, pair.previous], [6, pair.current]].map(([level, metrics]) =>
+		[pair.workload, pair.records, level, ...qualityMetrics.map(([key]) => Number(metrics[key].toFixed(3)))].join('\t')))
+	return [fields.join('\t'), ...rows].join('\n') + '\n'
+}
+
 function html(report) {
 	const esc = value => String(value).replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char])
 	const f = value => value == null ? '—' : typeof value === 'number' ? value.toLocaleString('en-US', { maximumFractionDigits: 3 }) : esc(value)
-	const columns = [['mode','Mode'],['protection','Protection'],['bytes','Bytes'],['packed_bytes','Logical bytes'],['pack_ms','Pack ms'],['open_ms','Open ms'],
-		['scan_ms','Scan ms'],['seek_ms','Shuffled ms'],['seek_p95_ms','p95 ms'],['verify_ms','Verify ms'],['duplicate_records','File aliases'],['delta_records','Deltas'],['max_rss_kib','High-water KiB']]
+	const columns = [['mode','Mode'],['protection','Protection'],['compression_level','Level'],['bytes','Bytes'],['packed_bytes','Logical bytes'],['pack_ms','Pack ms'],['open_ms','Open ms'],
+		['scan_ms','Scan ms'],['open_seek_ms','Open + shuffled ms'],['seek_ms','Shuffled ms'],['seek_p95_ms','p95 ms'],['verify_ms','Verify ms'],['duplicate_records','File aliases'],['delta_records','Deltas'],['max_rss_kib','High-water KiB']]
+	const quality = report.quality ? `<section><h2>Brotli quality 4 vs 6</h2><p>Protected tapes with 24-record pages. Median of ${report.quality.repeats} runs per quality, with alternating run order. Each timing is shown as quality 4 → 6. <a href="brotli-quality.tsv">Download the TSV</a>.</p><div class="scroll"><table><thead><tr><th>Workload</th><th>Files</th>${qualityMetrics.map(([, label]) => `<th>${label}</th>`).join('')}</tr></thead><tbody>${report.quality.pairs.map(pair => `<tr><td>${esc(pair.workload)}</td><td>${f(pair.records)}</td>${qualityMetrics.map(([key]) => `<td>${f(pair.previous[key])} → ${f(pair.current[key])}</td>`).join('')}</tr>`).join('')}</tbody></table></div></section>` : ''
 	const sections = report.workloads.map(workload => {
 		const sorted = [...workload.results].sort((a, b) => a.bytes - b.bytes)
 		const max = Math.max(...sorted.map(row => row.bytes))
@@ -204,7 +235,7 @@ function html(report) {
 :root{color-scheme:dark}body{margin:auto;max-width:82rem;padding:1.5rem;font:16px system-ui;background:#111b1a;color:#e1eee9}h1{font-size:clamp(2rem,6vw,4rem);letter-spacing:-.05em;margin:.5em 0}h2{color:#b0e4d2}p,li{max-width:78ch}section{margin:2rem 0;border-top:1px solid #37514a;padding-top:1rem}.bar{display:grid;grid-template-columns:minmax(6rem,15rem) 1fr minmax(6rem,9rem);gap:.5rem;align-items:center;margin:.3rem 0;font-size:.9rem}meter{width:100%;height:1.2rem}summary{cursor:pointer;margin:1rem 0}.scroll{overflow:auto}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}td,th{padding:.45rem .55rem;text-align:right;border-bottom:1px solid #2a4039;white-space:nowrap}td:first-child,td:nth-child(2),th:first-child,th:nth-child(2){text-align:left}tr:hover{background:#203630}a{color:#a0e8cb}pre{overflow:auto}.stack{display:flex;height:1.2rem;overflow:hidden;border-radius:.3rem}.legend{display:flex;flex-wrap:wrap;gap:.35rem 1rem;margin-top:.7rem;font-size:.82rem}.legend i{display:inline-block;width:.8em;height:.8em;margin-right:.35rem}</style>
 <main><h1>TapeStore benchmark matrix</h1><p>${esc(report.created)} · ${esc(report.node)} · ${esc(report.cpu)} · ${f(report.ram_gib)} GiB RAM · ${esc(report.baseline)}</p>
 <p>Bars show archive bytes. The gzip and Brotli stream archives include paths and lengths and use whole-stream decoding. Their timing includes reading the compressed file. Tape scan timings start after open, and the shuffled pass checks up to 2,000 records. The RSS column is the process high-water mark as of each case, including previous cases. Unmeasured cells show a dash.</p>
-<p><a href="matrix.json">Machine-readable results and physical accounting</a></p>${sections}<section><h2>Deferred maintenance lifecycle</h2>
+<p><a href="matrix.json">Machine-readable results and physical accounting</a> · <a href="carrier-density.tsv">Six-dot, eight-dot and ASCII comparison</a></p>${quality}${sections}<section><h2>Deferred maintenance lifecycle</h2>
 <pre>${esc(JSON.stringify(report.maintenance, null, 2))}</pre></section></main></html>`
 }
 
@@ -248,7 +279,7 @@ function runCase(name, description, records, modes) {
 	for (const [mode, options] of modes) results.push(tape(mode, options, records, name === 'Structured JSON' && mode === 'Default'))
 	if (legacy && name === 'Real dataset') results.push(tape('Previous TapeStore UTF-8', { legacy }, records))
 	results.push(framed(records, 'Framed gzip 6', zlib.gzipSync, zlib.gunzipSync))
-	if (records.length <= 2000) results.push(framed(records, 'Framed Brotli 6', data => zlib.brotliCompressSync(data, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 6 } }), zlib.brotliDecompressSync))
+	results.push(framed(records, 'Framed Brotli 6', data => zlib.brotliCompressSync(data, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 6 } }), zlib.brotliDecompressSync))
 	report.workloads.push({ name, description, records: records.length, raw_bytes: records.reduce((n, record) => n + record.value.length, 0), results })
 	console.log(`${name}: ${results.length} comparisons across ${records.length} files`)
 	fs.writeFileSync(path.join(out, 'matrix.json'), JSON.stringify(report, null, 2))
@@ -274,14 +305,18 @@ if (process.argv.includes('--delta-only')) {
 }
 
 for (const [name, description, records] of cases) {
-	const modes = process.argv.includes('--quick') ? variants.filter((_, i) => [0, 1, 6, 11, 17, 20].includes(i)) :
-		name === 'Large binary records' ? variants.filter((_, i) => [0, 1, 4, 17, 19, 20].includes(i)) : variants
+	const modes = process.argv.includes('--quick') ? variants.filter((_, i) => [0, 1, 5, 11, 17, 20].includes(i)) :
+		name === 'Large binary records' ? variants.filter((_, i) => [0, 1, 5, 17, 19, 20, 22].includes(i)) : variants
 	runCase(name, description, records, modes)
 }
-report.maintenance = maintenance(supplied.length ? supplied : cases[2][2])
+report.quality = compareQuality(cases.filter((_, i) => [0, 1, 2, 7].includes(i)))
+fs.writeFileSync(path.join(out, 'brotli-quality.tsv'), qualityTsv(report.quality))
+const maintenanceInput = supplied.length ? supplied : cases[2][2]
+report.maintenance = [4, 6].map(level => maintenance(maintenanceInput, level))
 if (process.argv.includes('--large')) {
-	runCase('100,000 tiny files', 'Deterministic short repetitive text, full scan and verification', generated(100_000, i => `Entry ${i}. A short repeated operational note.\n`), [variants[0], variants[11]])
-	runCase('100,000 JSON files', 'Deterministic distinct JSON documents with binary hex fields', generated(100_000, document), [variants[0], variants[11]])
+	const modes = variants.filter((_, i) => [0, 5, 11].includes(i))
+	runCase('100,000 tiny files', 'Deterministic short repetitive text, full scan and verification', generated(100_000, i => `Entry ${i}. A short repeated operational note.\n`), modes)
+	runCase('100,000 JSON files', 'Deterministic distinct JSON documents with binary hex fields', generated(100_000, document), modes)
 }
 fs.writeFileSync(path.join(out, 'matrix.json'), JSON.stringify(report, null, 2) + '\n')
 fs.writeFileSync(path.join(out, 'index.html'), html(report))
