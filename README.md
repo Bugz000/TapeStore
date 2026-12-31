@@ -16,7 +16,7 @@ Open the printed address, usually [http://127.0.0.1:8787/](http://127.0.0.1:8787
 
 - **Tables** lets you find, save, merge, and delete JSON records or transfer them as NDJSON. Use **Batch edits** to review a set of changes before committing.
 - **Files** lets you upload folders, browse or search their contents, preview files, download, move, and delete them. Open a supported SQLite file to work with its tables and rows.
-- **Tape map** highlights the stored bytes for the file or folder you hover over. Green shows the selected data, violet shows shared bytes, and pink shows the parity that can repair those same groups. Switch between **Braille** and **Hex** to inspect the same bytes. Clicking a file keeps its map in view.
+- **Tape map** highlights the stored bytes for the file or folder you hover over. Green shows the selected data, violet shows shared bytes, and pink shows its recovery parity. Hover over a Braille glyph or hex byte to see the files that use it. Hover over parity to see the files protected by its group.
 - **Maintenance** verifies, repairs, and compacts a tape. Archive settings control future maintenance. **Documentation → Anatomy of a tape** lets you build, damage, and recover a demo in the browser.
 
 ### How it performed on 2,000 real files
@@ -182,6 +182,7 @@ The server listens on loopback for one local user. Write requests under `/api/` 
 | `GET`, `POST`, `DELETE /api/sqlite` | List SQLite tables and page or edit rows. The browser docs give the key, revision, and value formats. |
 | `GET /api/preview` | First 1–200 rows, using `format=braille` or `format=hex`. |
 | `GET /api/tape-map` | Paged row bytes plus annotated column spans. Optional `path` selects a file, with `directory=true` for a folder. |
+| `GET /api/tape-map/cell` | Inspect a zero-based `segment`, `sequence`, and `column`. Returns file owners for a data byte or for the entire group protected by a parity byte. Pass the map’s `revision` to check for a stale view. Use `next` as `offset` to page through owners. |
 
 For example in PowerShell, with the server running:
 

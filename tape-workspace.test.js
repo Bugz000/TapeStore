@@ -127,6 +127,40 @@ test('the tape map follows shared payloads, pages large selections and marks no-
 	assert.equal(new Set(last.rows.map(row => row.group)).size <= 2, true)
 })
 
+test('reverse byte lookup follows shared data and parity coverage and rejects stale maps', async context => {
+	const { call, directory } = await workspace(context)
+	const file = path.join(directory, 'reverse.tape')
+	const value = Buffer.alloc(140, 42)
+	TapeStore.bulkLoad(file, [{ path: 'a.bin', value }, { path: 'b.bin', value }], {
+		pagePacking: false, dictionary: false, compressionMethod: 'none', deduplicateRecords: true
+	})
+	await call('/api/tape/open', { method: 'POST', json: { path: 'reverse.tape' } })
+	const map = (await call('/api/tape-map?path=a.bin')).result
+	const row = map.rows.find(row => row.runs.some(run => run.kind === 'selected'))
+	const dataColumn = row.runs.find(run => run.kind === 'selected').start
+	const lookup = '/api/tape-map/cell?segment=0&revision=' + map.revision
+	const data = (await call(lookup + '&sequence=' + row.sequence + '&column=' + dataColumn)).result
+	assert.equal(data.kind, 'data')
+	assert.deepEqual(data.owners.map(({ path, relation }) => [path, relation]), [['a.bin', 'selected'], ['b.bin', 'dependency']])
+	const parityRows = map.rows.filter(item => item.group === row.group)
+	for (const stripeRow of [parityRows[0], parityRows.at(-1)]) {
+		const parity = (await call(lookup + '&sequence=' + stripeRow.sequence + '&column=64')).result
+		assert.equal(parity.kind, 'parity')
+		assert.equal(parity.stripe, stripeRow.stripe)
+		assert.deepEqual(parity.owners.map(owner => owner.path), ['a.bin', 'b.bin'])
+	}
+	const metadata = (await call(lookup + '&sequence=' + row.sequence + '&column=96')).result
+	assert.equal(metadata.field, 'versionAndStripe')
+	assert.deepEqual(metadata.owners, [])
+	await call(lookup + '&sequence=' + row.sequence + '&column=128', { status: 400 })
+	await call('/api/file?path=a.bin', { method: 'DELETE' })
+	await call(lookup + '&sequence=' + row.sequence + '&column=' + dataColumn, { status: 409 })
+	const refreshed = (await call('/api/tape-map?path=b.bin')).result
+	const updated = (await call('/api/tape-map/cell?segment=0&revision=' + refreshed.revision +
+		'&sequence=' + row.sequence + '&column=' + dataColumn)).result
+	assert.deepEqual(updated.owners.map(({ path, state }) => [path, state]), [['b.bin', 'current'], ['a.bin', 'deleted']])
+})
+
 test('the library creates, switches and ejects tapes, and protects pending work', async context => {
 	const { call, directory } = await workspace(context)
 	fs.mkdirSync(path.join(directory, 'sub'))

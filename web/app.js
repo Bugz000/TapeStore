@@ -5,6 +5,7 @@ const value = id => $(id).value.trim()
 const state = { mounted: false, readOnly: true, busy: false, view: 'documents', collection: 'notes', pages: [undefined],
 	fileAfter: undefined, stagedOffset: 0, library: '', libraryOffset: 0, file: null, sqliteOffset: 0, sqliteKey: null }
 const tapeMap = { pinned: null, hovered: null, request: null, results: null, timer: null }
+const inspectedByte = { node: null, request: null, timer: null, next: null }
 const mapLabels = { data: 'Data cell 1', 'data-alt': 'Data cell 2', 'data-third': 'Data cell 3', selected: 'Selected payload',
 	page: 'Selected shared page', dependency: 'Referenced data', parity: 'Reed–Solomon parity', recovery: 'Parity for selection',
 	frame: 'Selected frame metadata', reference: 'Payload reference', index: 'Segment index', metadata: 'Row address',
@@ -288,20 +289,26 @@ function renderTapeMap() {
 		const bytes = row.hex?.match(/../g)
 		for (let start = 0; start < 128; start += width) {
 			const line = element('div', undefined, 'map-line')
+			line.dataset.segment = row.segment
+			line.dataset.sequence = row.sequence
 			const label = start ? '+' + start : row.offset === null ? 'missing' : '0x' + row.offset.toString(16).toUpperCase()
 			const location = element('span', label, 'map-offset')
 			location.title = 'Segment ' + (row.segment + 1) + ', group ' + row.group + ', stripe ' + (row.stripe + 1) + ', column ' + start
 			const body = element('span', undefined, 'map-values')
-			if (!bytes) body.append(element('span', (hex ? '?? ' : '·').repeat(width), 'map-damaged'))
-			else for (const run of row.runs) {
+			for (const run of row.runs) {
 				for (let from = Math.max(run.start, start); from < Math.min(run.end, start + width);) {
 					const cell = Math.floor(from / 32)
 					const to = Math.min(run.end, start + width, (cell + 1) * 32)
-					const slice = bytes.slice(from, to)
 					const damaged = row.damaged[cell] === true
-					const content = hex ? slice.join(' ') + ' ' : slice.map(byte => String.fromCharCode(0x2800 + parseInt(byte, 16))).join('')
-					const part = element('span', content, 'map-' + run.kind + (damaged ? ' map-damaged' : ''))
+					const part = element('span', undefined, 'map-' + run.kind + (damaged || !bytes ? ' map-damaged' : ''))
 					part.title = mapLabels[run.kind] + ', columns ' + from + '–' + (to - 1) + (damaged ? ' · CRC mismatch or unreadable row' : '')
+					for (let column = from; column < to; column++) {
+						const code = bytes?.[column]
+						const glyph = code ? String.fromCharCode(0x2800 + parseInt(code, 16)) : '·'
+						const byte = element('span', hex ? (code ?? '??') + ' ' : glyph, 'map-byte')
+						byte.dataset.column = column
+						part.append(byte)
+					}
 					body.append(part)
 					from = to
 				}
@@ -310,8 +317,85 @@ function renderTapeMap() {
 			fragment.append(line)
 		}
 	}
+	resetByteInspector()
 	$('map-rows').replaceChildren(fragment)
 }
+
+function resetByteInspector() {
+	clearTimeout(inspectedByte.timer)
+	inspectedByte.request?.abort()
+	inspectedByte.node?.removeAttribute('data-inspected')
+	inspectedByte.node = null
+	inspectedByte.next = null
+	$('map-cell-title').textContent = 'Byte inspector'
+	$('map-cell-status').textContent = 'Hover over a Braille glyph or hex byte. Use arrow keys when the tape rows have focus.'
+	$('map-cell-files').replaceChildren()
+	$('map-cell-files').hidden = true
+	$('map-cell-more').hidden = true
+}
+
+async function findByteOwners(offset = 0) {
+	const byte = inspectedByte.node
+	if (!byte) return
+	const row = byte.closest('.map-line')
+	const controlRequest = new AbortController()
+	inspectedByte.request = controlRequest
+	try {
+		const result = await request('tape-map/cell', { params: { ...row.dataset, column: byte.dataset.column,
+			revision: tapeMap.results.revision, offset }, signal: controlRequest.signal })
+		if (controlRequest.signal.aborted || byte !== inspectedByte.node) return
+		const names = { parity: 'Parity', data: 'Stored byte', index: 'Segment index', padding: 'Unused capacity', metadata: 'Row metadata' }
+		$('map-cell-title').textContent = names[result.kind] + ' · group ' + result.group + ' · stripe ' + (result.stripe + 1)
+		const count = result.total.toLocaleString()
+		const text = {
+			parity: count + ' file or record entries depend on this group. Every parity cell in the group protects the same data.' +
+				(result.includesIndex ? ' The group also protects part of the segment index.' : ''),
+			data: result.total ? count + ' file or record entries use this byte.' : 'No indexed file or record uses this byte.',
+			index: 'This byte stores part of the compressed catalog for the segment.',
+			padding: 'This byte fills unused space at the end of a group.',
+			metadata: 'This byte stores the row’s ' + result.field.replace(/[A-Z]/g, letter => ' ' + letter.toLowerCase()) + '.'
+		}
+		$('map-cell-status').textContent = text[result.kind] + (result.limited ? ' Some references could not be read.' : '')
+		if (!offset) $('map-cell-files').replaceChildren()
+		const relations = { selected: 'payload', page: 'shared page', dependency: 'shared reference target', frame: 'frame metadata', reference: 'reference descriptor' }
+		for (const owner of result.owners) {
+			const label = owner.document ? owner.document.collection + ' / ' + owner.document.id : owner.path
+			const item = element('li')
+			if (owner.state === 'current' && !owner.document) item.append(control(label, run(() => inspectFile(owner.path)), 'record-link'))
+			else item.append(element('span', label))
+			item.append(element('small', relations[owner.relation] + (owner.state === 'current' ? '' : ' · ' + owner.state)))
+			$('map-cell-files').append(item)
+		}
+		$('map-cell-files').hidden = !result.total
+		inspectedByte.next = result.next
+		$('map-cell-more').hidden = result.next === null
+	} catch (error) {
+		if (!controlRequest.signal.aborted && byte === inspectedByte.node) $('map-cell-status').textContent = error.message
+	}
+}
+
+function selectMapByte(byte) {
+	if (!byte || inspectedByte.node === byte) return
+	resetByteInspector()
+	inspectedByte.node = byte
+	byte.dataset.inspected = 'true'
+	$('map-cell-status').textContent = 'Looking up column ' + byte.dataset.column + '…'
+	inspectedByte.timer = setTimeout(findByteOwners, 70)
+}
+
+$('map-rows').addEventListener('pointerover', event => selectMapByte(event.target.closest('.map-byte')))
+$('map-rows').addEventListener('click', event => selectMapByte(event.target.closest('.map-byte')))
+$('map-rows').addEventListener('keydown', event => {
+	const delta = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -Number(value('map-width')), ArrowDown: Number(value('map-width')) }[event.key]
+	if (!delta) return
+	event.preventDefault()
+	const bytes = [...$('map-rows').querySelectorAll('.map-byte')]
+	const index = inspectedByte.node ? bytes.indexOf(inspectedByte.node) + delta : 0
+	const byte = bytes[Math.max(0, Math.min(bytes.length - 1, index))]
+	selectMapByte(byte)
+	byte?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+})
+on('map-cell-more', () => inspectedByte.next === null ? undefined : findByteOwners(inspectedByte.next))
 
 async function showTapeMap(target = tapeMap.hovered ?? tapeMap.pinned, page = 0) {
 	clearTimeout(tapeMap.timer)
@@ -327,6 +411,7 @@ async function showTapeMap(target = tapeMap.hovered ?? tapeMap.pinned, page = 0)
 	} catch (error) {
 		if (controller.signal.aborted) return
 		tapeMap.results = null
+		resetByteInspector()
 		$('map-status').textContent = error.message
 		$('map-rows').replaceChildren()
 		$('map-prev').disabled = $('map-next').disabled = true

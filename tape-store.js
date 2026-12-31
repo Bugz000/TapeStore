@@ -2495,14 +2495,14 @@ class TapeStore {
 			}
 		}
 		if (!reference && !(mode & FRAME_BLOCK_REFERENCES)) return spans
-		if (end - bodyStart > budget.bytes || dependency && reference) {
+		const bytesToRead = reference ? Math.min(24, end - bodyStart) : end - bodyStart
+		if (bytesToRead > budget.bytes || dependency && reference) {
 			budget.limited = true
 			return spans
 		}
-		const stored = this._readRange(bodyStart, end - bodyStart)
-		budget.bytes -= stored.length
+		budget.bytes -= bytesToRead
 		if (reference) {
-			const reader = pageReader(stored)
+			const reader = pageReader(this._readRange(bodyStart, bytesToRead))
 			const offset = reader.number()
 			const length = reader.number()
 			const pageOffset = reader.number() - 1
@@ -2510,13 +2510,24 @@ class TapeStore {
 				for (const child of this._mapFrame({ frameOffset: offset, frameLength: length, pageOffset: pageOffset < 0 ? undefined : pageOffset }, budget, true)) spans.push(child)
 			}
 		} else {
-			for (let cursor = 0; cursor + 2 <= stored.length;) {
-				const type = stored[cursor++]
-				const length = stored[cursor++]
+			let block = Buffer.alloc(0)
+			let base = bodyStart
+			const seen = new Set()
+			for (let cursor = bodyStart; cursor + 2 <= end;) {
+				if (cursor + Math.min(10, end - cursor) > base + block.length) {
+					base = cursor
+					block = this._readRange(base, Math.min(64 * 1024, end - base))
+				}
+				const type = block[cursor++ - base]
+				const length = block[cursor++ - base]
 				if (type === 0) cursor += length
-				else if (type === 1 && cursor + 8 <= stored.length) {
-					const offset = Number(stored.readBigUInt64BE(cursor))
-					if (offset + length <= bodyStart + cursor - 2) spans.push({ start: offset, end: offset + length, kind: 'dependency' })
+				else if (type === 1 && cursor + 8 <= end) {
+					const offset = Number(block.readBigUInt64BE(cursor - base))
+					const key = offset + ':' + length
+					if (offset + length <= cursor - 2 && !seen.has(key)) {
+						seen.add(key)
+						spans.push({ start: offset, end: offset + length, kind: 'dependency' })
+					}
 					cursor += 8
 				} else break
 			}

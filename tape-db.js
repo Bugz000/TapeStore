@@ -483,6 +483,17 @@ class TapeDB {
 		return inspectTape(this.store, { ...options, path: path === undefined ? undefined : archivePath(path) })
 	}
 
+	async fileMapCell(options) {
+		const { inspectTapeCell } = require('./tape-map')
+		const result = await inspectTapeCell(this.store, options)
+		if (!result || result.stale) return result
+		for (const owner of result.owners) {
+			const match = /^@tapedb\/([^/]+)\/([0-9a-f]+)\.json$/.exec(owner.path)
+			if (match) owner.document = { collection: match[1], id: Buffer.from(match[2], 'hex').toString('utf8') }
+		}
+		return result
+	}
+
 	putFile(path, data) {
 		path = archivePath(path)
 		if (!Buffer.isBuffer(data)) throw invalid('file data must be a Buffer')

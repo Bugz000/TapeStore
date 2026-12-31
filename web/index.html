@@ -131,6 +131,12 @@
               <li class="map-frame">Frame / reference</li><li class="map-index">Index</li><li class="map-metadata">Row address</li><li class="map-checksum">Checksums</li>
             </ul>
             <div id="map-rows" class="map-rows" tabindex="0" aria-label="Stored tape rows"></div>
+            <section class="cell-inspector" aria-labelledby="map-cell-title">
+              <h3 id="map-cell-title">Byte inspector</h3>
+              <p id="map-cell-status" class="empty" role="status">Hover over a Braille glyph or hex byte. Use arrow keys when the tape rows have focus.</p>
+              <ul id="map-cell-files" class="cell-files" hidden></ul>
+              <button type="button" id="map-cell-more" hidden>More files</button>
+            </section>
             <div class="inline wrap map-controls">
               <button type="button" id="map-prev" disabled>Previous rows</button><button type="button" id="map-next" disabled>Next rows</button>
               <button type="button" id="map-next-files" hidden>Map next files</button>

@@ -195,6 +195,15 @@ async function route(db, request, response, url) {
 			if (!Number.isSafeInteger(page) || page < 0) throw new TapeDBError('page must be a nonnegative integer', 400)
 			return send(response, db.fileMap(get('path'), { page, directory: get('directory') === 'true', after: get('after') }))
 		}
+		case 'GET /api/tape-map/cell': {
+			const fields = { segment: get('segment'), sequence: get('sequence'), column: get('column'), offset: get('offset') ?? '0' }
+			if (get('revision') !== undefined) fields.revision = get('revision')
+			if (Object.values(fields).some(value => !/^\d+$/.test(value ?? '') || !Number.isSafeInteger(Number(value))) || Number(fields.column) >= 128)
+				throw new TapeDBError('choose a segment, row sequence and byte column from 0 to 127', 400)
+			const result = requireRow(await db.fileMapCell(Object.fromEntries(Object.entries(fields).map(([name, value]) => [name, Number(value)]))))
+			if (result.stale) throw new TapeDBError('the tape map changed. Refresh its rows before inspecting a byte.', 409)
+			return send(response, result)
+		}
 		default: throw new TapeDBError('route not found', 404)
 	}
 }

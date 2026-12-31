@@ -1,10 +1,124 @@
 'use strict'
 
 const fs = require('node:fs')
+const { setImmediate: yieldToServer } = require('node:timers/promises')
 const { TapeStore } = require('./tape-store')
 
 const GROUPS_PER_PAGE = 2
 const FILES_PER_PAGE = 500
+const OWNERS_PER_PAGE = 50
+const revisions = new WeakMap()
+const reverseIndexes = new WeakMap()
+let lastRevision = 0
+
+function tapeRevision(store) {
+	let revision = revisions.get(store.indexEntries)
+	if (!revision) {
+		revision = ++lastRevision
+		revisions.set(store.indexEntries, revision)
+	}
+	return revision
+}
+
+async function indexOwners(part, isCurrent) {
+	const frames = new Map()
+	for (const entry of part.indexEntries) {
+		if (entry.kind !== 'record' || !entry.frameLength) continue
+		const existing = frames.get(entry.frameOffset)
+		if (existing) existing.push(entry)
+		else frames.set(entry.frameOffset, [entry])
+	}
+	const intervals = []
+	const budget = { bytes: Infinity, limited: false }
+	let deadline = performance.now() + 12
+	for (const [start, entries] of [...frames].sort((a, b) => a[0] - b[0])) {
+		if (performance.now() >= deadline) {
+			await yieldToServer()
+			if (!isCurrent()) return null
+			deadline = performance.now() + 12
+		}
+		const entry = entries[0]
+		let spans
+		try { spans = part._mapFrame(entry, budget) }
+		catch {
+			budget.limited = true
+			spans = [{ start, end: start + entry.frameLength, kind: 'selected' }]
+		}
+		for (const span of spans) if (span.end > span.start) intervals.push({ ...span, entries })
+	}
+	intervals.sort((a, b) => a.start - b.start)
+	let end = 0
+	for (const interval of intervals) interval.maxEnd = end = Math.max(end, interval.end)
+	return { intervals, limited: budget.limited }
+}
+
+const ownerRank = { dependency: 0, frame: 1, reference: 2, page: 3, selected: 4 }
+
+function queryOwners(index, start, end) {
+	const { intervals } = index
+	let first = 0
+	let last = intervals.length
+	while (first < last) {
+		const mid = Math.floor((first + last) / 2)
+		if (intervals[mid].start < end) first = mid + 1
+		else last = mid
+	}
+	const result = new Map()
+	for (let i = first - 1; i >= 0 && intervals[i].maxEnd > start; i--) {
+		const interval = intervals[i]
+		if (interval.end <= start) continue
+		for (const entry of interval.entries) {
+			const prior = result.get(entry)
+			if (!prior || ownerRank[interval.kind] > ownerRank[prior]) result.set(entry, interval.kind)
+		}
+	}
+	return result
+}
+
+async function inspectTapeCell(store, { segment, sequence, column, revision, offset }) {
+	store.assertOpen()
+	const snapshot = store.indexEntries
+	const revisionNow = tapeRevision(store)
+	const isCurrent = () => !store.closed && store.indexEntries === snapshot
+	if (revision !== undefined && revision !== revisionNow) return { stale: true }
+	const part = (store.segments || [store])[segment]
+	const geometry = TapeStore.rowGeometry()
+	if (!part?.info || sequence >= part.info.groupCount * geometry.stripes) return null
+	const { group, stripe } = geometry.rowPosition(sequence, part.info.groupCount)
+	const { cellBytes, columns } = geometry
+	const { groupBytes, rowDataBytes, redundant, sourceLength, indexOffset } = part.info
+	const result = { segment, sequence, column, group, stripe, owners: [], total: 0, next: null }
+	const fields = Object.entries(columns).filter(([name]) => !['firstData', 'secondData', 'thirdCell', 'metadata'].includes(name))
+	const field = fields.find(([, [from, to]]) => column >= from && column < to)?.[0]
+	if (field) return { ...result, kind: 'metadata', field }
+	const parity = redundant && column >= cellBytes * 2
+	const groupStart = group * groupBytes
+	const byte = groupStart + stripe * rowDataBytes + column
+	if (!parity && byte >= sourceLength) return { ...result, kind: 'padding' }
+	if (!parity && byte >= indexOffset) return { ...result, kind: 'index', logicalOffset: byte }
+	const start = parity ? groupStart : byte
+	const end = parity ? groupStart + groupBytes : byte + 1
+	const entries = part.indexEntries
+	let work = reverseIndexes.get(entries)
+	if (!work) {
+		work = indexOwners(part, isCurrent)
+		reverseIndexes.set(entries, work)
+	}
+	const index = await work
+	if (!index || !isCurrent()) {
+		if (!index && reverseIndexes.get(entries) === work) reverseIndexes.delete(entries)
+		return { stale: true }
+	}
+	const owners = [...queryOwners(index, start, end)].map(([entry, relation]) => {
+		const current = store._find(entry.path)
+		const state = !current || current.kind === 'tombstone' ? 'deleted'
+			: (current.segment ?? 0) === segment && current.frameOffset === entry.frameOffset ? 'current' : 'older'
+		return { path: entry.path, relation, state }
+	}).sort((a, b) => (a.state !== 'current') - (b.state !== 'current') || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+	return { ...result, kind: parity ? 'parity' : 'data', logicalOffset: start, includesIndex: parity && end > indexOffset,
+		owners: owners.slice(offset, offset + OWNERS_PER_PAGE), total: owners.length, limited: index.limited,
+		next: offset + OWNERS_PER_PAGE < owners.length ? offset + OWNERS_PER_PAGE : null }
+}
 
 function groupRanges(part, spans) {
 	const groupBytes = part.info.groupBytes
@@ -148,7 +262,8 @@ function inspectTape(store, { path, directory, after = '', page = 0 } = {}) {
 	}
 	rows.sort((a, b) => a.segment - b.segment || a.sequence - b.sequence)
 	return { path, directory, files, nextAfter, limitedReferences: budget.limited, page, pages: Math.ceil(groupCount / GROUPS_PER_PAGE), groupCount,
+		revision: tapeRevision(store),
 		rowBytes: store.rowLayout.bytes, encoding: store.rowLayout.encoding, rows }
 }
 
-module.exports = { inspectTape }
+module.exports = { inspectTape, inspectTapeCell }
