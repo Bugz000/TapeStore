@@ -120,6 +120,8 @@ async function browseTapes(directory = state.library, offset = 0) {
 	state.libraryOffset = result.next
 	$('library-root').textContent = result.root
 	$('create-tape').hidden = !result.canCreate
+	$('open-read-only').disabled = !result.canCreate
+	if (!result.canCreate) $('open-read-only').checked = true
 	drawPath('library-path', 'Library', result.directory, browseTapes)
 	const items = result.entries.map(entry => {
 		const row = element('div', undefined, 'result-row')
@@ -135,7 +137,8 @@ async function browseTapes(directory = state.library, offset = 0) {
 }
 
 async function openTape(action, path) {
-	await post('tape/' + action, { path })
+	await post('tape/' + action, action === 'create' ? { path, redundancy: $('new-tape-parity').checked }
+		: { path, readOnly: $('open-read-only').checked })
 	$('directory').value = ''
 	$('file-query').value = ''
 	clearFile()
@@ -274,7 +277,7 @@ function renderTapeMap() {
 		? result.path + (result.directory ? '/ · ' + result.files + ' files in this batch' : '')
 		: 'Physical tape order. Hover over a file or folder to locate its rows.',
 	result.groupCount ? result.groupCount.toLocaleString() + ' groups · Page ' + (result.page + 1) + ' of ' + result.pages : 'No indexed rows to show.',
-	result.limitedReferences ? 'Some reference targets exceed the preview read budget.' : '',
+	result.limitedReferences ? 'Some reference targets could not be mapped within this preview.' : '',
 	result.encoding === 'binary' ? result.rowBytes + '-byte binary rows.' : 'Legacy ' + result.encoding.toUpperCase() + ' rows shown as decoded byte values.']
 	$('map-status').textContent = status.filter(Boolean).join(' ')
 	$('map-prev').disabled = result.page === 0

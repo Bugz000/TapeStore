@@ -76,6 +76,8 @@ test('archive uploads commit together, show safe previews and support rename and
 	await call('/api/move-file?path=folder/sample.html', { method: 'POST', json: { destination: 'finished/example.html' } })
 	const search = (await call('/api/search-files?query=example')).result
 	assert.deepEqual(search.results.map(row => row.path), ['finished/example.html'])
+	await call('/api/file?path=folder/direct.txt', { method: 'PUT', body: 'immediate upload' })
+	assert.equal((await call('/api/file?path=folder/direct.txt')).result, 'immediate upload')
 	await call('/api/file?path=finished/example.html', { method: 'DELETE' })
 	await call('/api/file?path=finished/example.html', { status: 404 })
 })
@@ -140,8 +142,32 @@ test('the library creates, switches and ejects tapes, and protects pending work'
 	await call('/api/collections', { status: 409 })
 	const list = (await call('/api/tapes?directory=sub')).result
 	assert.deepEqual(list.entries.map(row => row.path), ['sub/new.tape'])
+	fs.writeFileSync(path.join(directory, 'unrecognized.bin'), Buffer.from('ordinary binary file'))
+	await call('/api/tape/open', { method: 'POST', json: { path: 'unrecognized.bin' }, status: 422 })
+	await call('/api/tape/open', { method: 'POST', json: { path: 'main.tape', readOnly: true } })
+	assert.equal((await call('/api/info')).result.readOnly, true)
 	await call('/api/tape/open', { method: 'POST', json: { path: 'main.tape' } })
 	assert.equal((await call('/api/info')).result.name, 'main.tape')
+	assert.equal((await call('/api/info')).result.readOnly, false)
+})
+
+test('batch, NDJSON and PostgREST workflows share the committed table', async context => {
+	const { call } = await workspace(context)
+	const query = '?collection=notes'
+	await call('/api/import' + query, { method: 'POST', body: '{"id":"imported","document":{"score":1}}\n' })
+	await call('/api/transact' + query, { method: 'POST', json: { operations: [{ op: 'put', id: 'batch', document: { score: 2 } }] } })
+	const rest = '/rest/v1/notes'
+	await call(rest, { method: 'POST', json: { id: 'rest', score: 3 }, status: 201, headers: { Prefer: 'return=representation' } })
+	const found = (await call(rest + '?score=gte.2&select=id,score&order=score.asc')).result
+	assert.deepEqual(found, [{ id: 'batch', score: 2 }, { id: 'rest', score: 3 }])
+	await call(rest + '?id=eq.rest', { method: 'PATCH', json: { score: 4 }, headers: { Prefer: 'return=representation' } })
+	const exported = (await call('/api/export' + query + '&where=' + encodeURIComponent('{"score":4}'))).result
+	assert.deepEqual(exported.trim().split('\n').map(JSON.parse), [{ id: 'rest', document: { id: 'rest', score: 4 } }])
+	await call('/api/batch' + query, { method: 'POST', json: { operations: [{ op: 'delete', id: 'imported' }] } })
+	await call(rest + '?id=eq.rest', { method: 'DELETE', status: 409 })
+	await call('/api/flush', { method: 'POST' })
+	await call(rest + '?id=eq.rest', { method: 'DELETE', status: 204 })
+	await call('/api/document' + query + '&id=rest', { status: 404 })
 })
 
 test('archived SQLite supports verified row updates and rejects stale revisions', async context => {

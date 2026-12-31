@@ -80,7 +80,13 @@ function inspectTape(store, { path, directory, after = '', page = 0 } = {}) {
 		const spans = bySegment.get(segment) || new Map()
 		if (!spans.has(entry.frameOffset)) {
 			const part = parts[segment]
-			for (const span of part._mapFrame(entry, budget)) {
+			let frame
+			try { frame = part._mapFrame(entry, budget) }
+			catch {
+				budget.limited = true
+				frame = [{ start: entry.frameOffset, end: entry.frameOffset + entry.frameLength, kind: 'selected' }]
+			}
+			for (const span of frame) {
 				if (span.end <= span.start) continue
 				const key = span.start + ':' + span.end + ':' + span.kind
 				spans.set(key, span)

@@ -2491,7 +2491,7 @@ class TapeStore {
 			budget.bytes -= dictionary.length
 			if (dictionary.subarray(0, 4).equals(DICTIONARY_MAGIC)) {
 				const dictionaryEnd = frameLengthFromHeader(dictionary)
-				if (dictionaryEnd <= start) spans.unshift({ start: 0, end: dictionaryEnd, kind: 'dependency' })
+				if (dictionaryEnd <= start) spans.push({ start: 0, end: dictionaryEnd, kind: 'dependency' })
 			}
 		}
 		if (!reference && !(mode & FRAME_BLOCK_REFERENCES)) return spans
@@ -2507,7 +2507,7 @@ class TapeStore {
 			const length = reader.number()
 			const pageOffset = reader.number() - 1
 			if (length >= FRAME_HEADER_BYTES && offset + length <= start) {
-				spans.unshift(...this._mapFrame({ frameOffset: offset, frameLength: length, pageOffset: pageOffset < 0 ? undefined : pageOffset }, budget, true))
+				for (const child of this._mapFrame({ frameOffset: offset, frameLength: length, pageOffset: pageOffset < 0 ? undefined : pageOffset }, budget, true)) spans.push(child)
 			}
 		} else {
 			for (let cursor = 0; cursor + 2 <= stored.length;) {
@@ -2516,7 +2516,7 @@ class TapeStore {
 				if (type === 0) cursor += length
 				else if (type === 1 && cursor + 8 <= stored.length) {
 					const offset = Number(stored.readBigUInt64BE(cursor))
-					if (offset + length <= bodyStart + cursor - 2) spans.unshift({ start: offset, end: offset + length, kind: 'dependency' })
+					if (offset + length <= bodyStart + cursor - 2) spans.push({ start: offset, end: offset + length, kind: 'dependency' })
 					cursor += 8
 				} else break
 			}

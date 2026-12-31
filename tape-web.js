@@ -114,7 +114,6 @@ async function route(db, request, response, url) {
 	const id = get('id')
 	const key = request.method + ' ' + url.pathname
 	switch (key) {
-		case 'GET /api/info': return send(response, { ...db.info(), name: path.basename(db.store.filePath) })
 		case 'GET /api/maintenance': return send(response, db.maintenance(get('workspace') === undefined ? undefined : Number(get('workspace'))))
 		case 'GET /api/collections': return send(response, db.collections())
 		case 'GET /api/document': return send(response, requireRow(db.get(collection, id)))
@@ -176,6 +175,7 @@ async function route(db, request, response, url) {
 			return
 		}
 		case 'POST /api/file': return send(response, db.putFile(get('path'), await body(request, EDIT_LIMIT)), 201)
+		case 'PUT /api/file': return send(response, db.storeFiles([{ path: get('path'), data: await body(request, EDIT_LIMIT) }]))
 		case 'POST /api/upload': return send(response, db.storeFiles(await upload(request)), 201)
 		case 'POST /api/move-file': return send(response, db.moveFile(get('path'), (await jsonBody(request)).destination))
 		case 'DELETE /api/file': return send(response, db.removeFile(get('path')))
@@ -257,12 +257,17 @@ function makeServer(db, { library = db ? path.dirname(db.store.filePath) : proce
 						if (create && readOnly) throw new TapeDBError('the workspace is read-only', 403)
 						let next = null
 						if (!eject) {
+							const openReadOnly = readOnly || !create && input?.readOnly === true
 							const file = libraryPath(root, input?.path, create)
 							if (!/\.(tape|bin)$/i.test(file)) throw new TapeDBError('choose a .tape or .bin file', 400)
 							if (create && fs.existsSync(file)) throw new TapeDBError('a tape with that name already exists', 409)
 							if (!create && !fs.statSync(file).isFile()) throw new TapeDBError('choose a tape file', 400)
-							if (!create && tape && fs.realpathSync(tape.store.filePath) === file) return send(response, status())
-							next = TapeDB.open(file, { create, readOnly, redundancy: input?.redundancy !== false })
+							if (!create && tape && tape.store.readOnly === openReadOnly && fs.realpathSync(tape.store.filePath) === file) return send(response, status())
+							try { next = TapeDB.open(file, { create, readOnly: openReadOnly, redundancy: input?.redundancy !== false }) }
+							catch (error) {
+								if (error.message === 'no valid v9 tape rows were found') throw new TapeDBError('this file contains no readable TapeStore rows', 422)
+								throw error
+							}
 						}
 						tape?.close()
 						tape = next
