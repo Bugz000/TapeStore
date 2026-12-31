@@ -88,6 +88,43 @@ test('archive uploads commit together, show safe previews and support rename and
 	await call('/api/file?path=finished/example.html', { status: 404 })
 })
 
+test('downloads and media support byte ranges, HEAD, and safe resume after file replacement', async context => {
+	const { call } = await workspace(context)
+	const file = '/api/file?path=audio.wav'
+	const inline = '/api/file-inline?path=audio.wav'
+	const wav = 'RIFF....WAVE0123456789'
+	await call(file, { method: 'PUT', body: wav })
+	const head = await call(file, { method: 'HEAD', headers: { Range: 'bytes=0-2' } })
+	assert.equal(head.result, '')
+	assert.equal(head.headers.get('Content-Length'), String(wav.length))
+	assert.equal(head.headers.get('Accept-Ranges'), 'bytes')
+	assert.match(head.headers.get('Content-Disposition'), /^attachment;/)
+	const etag = head.headers.get('ETag')
+	assert.match(etag, /^"[a-f0-9]{64}"$/)
+	const slice = await call(inline, { headers: { Range: 'bytes=8-11' }, status: 206 })
+	assert.equal(slice.headers.get('Content-Type'), 'audio/wav')
+	assert.equal(slice.headers.get('Content-Range'), `bytes 8-11/${wav.length}`)
+	assert.equal(slice.headers.get('Content-Length'), '4')
+	assert.equal(slice.result, 'WAVE')
+	assert.equal((await call(inline, { method: 'HEAD' })).headers.get('Content-Length'), String(wav.length))
+	assert.equal((await call(file, { headers: { Range: 'bytes=-3' }, status: 206 })).result, '789')
+	assert.equal((await call(file, { headers: { Range: 'bytes=12-', 'If-Range': etag }, status: 206 })).result, '0123456789')
+	assert.equal((await call(file, { headers: { Range: 'bytes=12-9999999' }, status: 206 })).result, '0123456789')
+	assert.equal((await call(file, { headers: { Range: 'bytes=0-1,8-9' } })).result, wav)
+	const unsatisfiable = await call(file, { headers: { Range: 'bytes=999-' }, status: 416 })
+	assert.equal(unsatisfiable.headers.get('Content-Range'), `bytes */${wav.length}`)
+	await call(file, { headers: { Range: 'bytes=0-1', 'If-None-Match': 'W/' + etag }, status: 304 })
+	const replacement = 'new audio data'
+	await call(file, { method: 'PUT', body: replacement })
+	const fallback = await call(file, { headers: { Range: 'bytes=12-', 'If-Range': etag } })
+	assert.equal(fallback.result, replacement)
+	assert.notEqual(fallback.headers.get('ETag'), etag)
+	await call(file, { headers: { Range: 'bytes=12-', 'If-Match': etag }, status: 412 })
+	await call(inline, { headers: { Range: 'bytes=1-2' }, status: 415 })
+	await call(file, { method: 'PUT', body: '' })
+	assert.equal((await call(file, { headers: { Range: 'bytes=0-1' }, status: 416 })).headers.get('Content-Range'), 'bytes */0')
+})
+
 test('browser uploads queue during a transfer, show committed progress, and continue after a failed batch', async () => {
 	const source = fs.readFileSync(path.join(__dirname, 'web', 'uploads.js'), 'utf8')
 	const makeUploadQueue = vm.runInNewContext(source + '\nmakeUploadQueue', { FormData })

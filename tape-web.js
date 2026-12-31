@@ -4,7 +4,7 @@ const http = require('node:http')
 const fs = require('node:fs')
 const path = require('node:path')
 const { isUtf8 } = require('node:buffer')
-const { randomUUID } = require('node:crypto')
+const { createHash, randomUUID } = require('node:crypto')
 const { Readable } = require('node:stream')
 const { pipeline } = require('node:stream/promises')
 const { TapeDB, TapeDBError } = require('./tape-db')
@@ -59,8 +59,49 @@ function requireRow(row) {
 	return row
 }
 
+function downloadDisposition(name) {
+	return `attachment; filename*=UTF-8''${encodeURIComponent(name).replace(/['()]/g, c => '%' + c.charCodeAt(0).toString(16))}`
+}
+
 function attachment(response, name, type) {
-	response.writeHead(200, { 'Content-Type': type, 'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(name).replace(/['()]/g, c => '%' + c.charCodeAt(0).toString(16))}` })
+	response.writeHead(200, { 'Content-Type': type, 'Content-Disposition': downloadDisposition(name) })
+}
+
+function byteRange(header, size) {
+	const match = /^bytes=(\d*)-(\d*)$/i.exec(header || '')
+	if (!match || (!match[1] && !match[2])) return undefined
+	const [, first, last] = match
+	if (first && last && Number(last) < Number(first)) return undefined
+	const start = first ? Number(first) : Math.max(0, size - Number(last))
+	const end = Math.min(size - 1, first && last ? Number(last) : size - 1)
+	return start <= end ? { start, end } : null
+}
+
+function sendFile(request, response, file, type, download = false) {
+	const { data } = file
+	const etag = '"' + (file.payloadSha256 ?? createHash('sha256').update(data).digest('hex')) + '"'
+	const headers = request.headers
+	response.setHeader('ETag', etag)
+	response.setHeader('Accept-Ranges', 'bytes')
+	if (headers['if-match'] && !headers['if-match'].split(',').some(tag => ['*', etag].includes(tag.trim()))) {
+		response.writeHead(412)
+		return response.end()
+	}
+	if (headers['if-none-match']?.split(',').some(tag => ['*', etag].includes(tag.trim().replace(/^W\//, '')))) {
+		response.writeHead(304)
+		return response.end()
+	}
+	const head = request.method === 'HEAD'
+	const range = !head && (!headers['if-range'] || headers['if-range'] === etag) ? byteRange(headers.range, data.length) : undefined
+	if (range === null) {
+		response.writeHead(416, { 'Content-Range': `bytes */${data.length}` })
+		return response.end()
+	}
+	const payload = range ? data.subarray(range.start, range.end + 1) : data
+	if (range) response.setHeader('Content-Range', `bytes ${range.start}-${range.end}/${data.length}`)
+	if (download) response.setHeader('Content-Disposition', downloadDisposition(path.posix.basename(file.path)))
+	response.writeHead(range ? 206 : 200, { 'Content-Type': type, 'Content-Length': payload.length })
+	return response.end(head ? undefined : payload)
 }
 
 function previewType(data) {
@@ -163,20 +204,15 @@ async function route(db, request, response, url) {
 		case 'GET /api/files': return send(response, db.listFiles(get('directory') || '', { after: get('after'), limit: Math.max(1, Math.min(1000, Number(get('limit')) || 200)) }))
 		case 'GET /api/search-files': return send(response, db.searchFiles(get('query'), { directory: get('directory'), after: get('after') }))
 		case 'GET /api/file-preview': return send(response, filePreview(requireRow(db.getFile(get('path')))))
+		case 'HEAD /api/file-inline':
 		case 'GET /api/file-inline': {
 			const file = requireRow(db.getFile(get('path')))
 			const type = previewType(file.data)
 			if (!type || !/^(image|audio|video)\//.test(type)) throw new TapeDBError('this file has no inline media preview', 415)
-			response.writeHead(200, { 'Content-Type': type, 'Content-Length': file.data.length })
-			response.end(file.data)
-			return
+			return sendFile(request, response, file, type)
 		}
-		case 'GET /api/file': {
-			const file = requireRow(db.getFile(get('path')))
-			attachment(response, path.posix.basename(file.path), 'application/octet-stream')
-			response.end(file.data)
-			return
-		}
+		case 'HEAD /api/file':
+		case 'GET /api/file': return sendFile(request, response, requireRow(db.getFile(get('path'))), 'application/octet-stream', true)
 		case 'POST /api/file': return send(response, db.putFile(get('path'), await body(request, db.availableFileDraftBytes(get('path')))), 201)
 		case 'PUT /api/file': return send(response, db.storeFiles([{ path: get('path'), data: await body(request) }]))
 		case 'POST /api/upload': return send(response, db.storeFiles(await upload(request)), 201)

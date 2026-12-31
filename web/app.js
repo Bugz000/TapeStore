@@ -716,9 +716,14 @@ async function inspectFile(path) {
 		media.src = url('file-inline', { path })
 		if (type === 'image') media.alt = path
 		else { media.controls = true; media.preload = 'metadata' }
+		media.addEventListener('error', () => {
+			if (media.isConnected) $('file-content').replaceChildren(element('p', 'The browser could not play or display this file. Use Download to open it locally.', 'empty'))
+		}, { once: true })
 		$('file-content').append(media)
 	} else {
-		$('file-content').append(element('p', 'Binary preview', 'empty'), element('pre', preview.hex.match(/.{1,32}/g)?.join('\n') || 'Empty file'))
+		const shown = preview.hex.length / 2
+		const label = shown < preview.bytes ? `Hex preview of the first ${shown} bytes` : 'Hex preview'
+		$('file-content').append(element('p', label, 'empty'), element('pre', preview.hex.match(/.{1,32}/g)?.join('\n') || 'Empty file'))
 	}
 }
 

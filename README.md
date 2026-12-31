@@ -161,6 +161,8 @@ In the browser, **Save record**, **Merge fields**, **Delete record**, and file u
 
 In **Files**, select another folder or batch of files while an upload is running. Selections queue in order and keep the tape and directory you chose for each one. Folder uploads preserve relative paths. The Uploads panel tracks bytes sent and files committed to tape. The queue continues if a job fails. Large files transfer individually, with capacity governed by available memory and disk space and the tape format’s 32-bit record lengths.
 
+Downloads support byte ranges for resuming transfers. The browser can seek within supported audio and video in the file preview.
+
 The Windows GUI provides lookup, filtering, direct editing and deletion, and staged writes. Its archive tab packs and extracts directories, uploads and downloads files, deletes files, previews Braille or hex, verifies, repairs, and compacts. It runs its own local backend and can open the full Web workspace on that same backend. The native script requires Windows PowerShell with WinForms.
 
 The SQLite browser supports self-contained SQLite files up to 32 MiB on Node builds that include `node:sqlite`. It reads tables and views and edits rows in ordinary tables with a row ID or usable primary key. Checkpoint SQLite WAL data before archiving. Other database files can be downloaded. Use NDJSON import to edit their exported records as native TapeStore tables.
@@ -186,6 +188,7 @@ The server listens on loopback for one local user. Write requests under `/api/` 
 | `GET /api/export`, `POST /api/import` | Query `collection`. Export streams NDJSON. Import takes a raw NDJSON body of up to 32 MiB. |
 | `GET /api/files`, `GET /api/file`, `POST /api/file`, `POST /api/remove-file` | Browse with `directory` and optional `after`. For file operations use `path`. `POST /api/file` stages raw bytes within the shared 64 MiB draft budget. |
 | `GET /api/search-files`, `/api/file-preview`, `/api/file-inline` | Search files or inspect a file at `path`. Inline playback is available for recognized passive media formats. |
+| `HEAD /api/file`, `HEAD /api/file-inline` | Return the file's length, type, range support, and content ETag without a body. Both `GET` routes accept single `Range: bytes=…` requests. Send `If-Range` with the ETag to resume only when the bytes still match. |
 | `POST /api/upload`, `/api/move-file`; `DELETE /api/file` | Commit uploads, moves, or deletions. Upload uses multipart parts `paths` (JSON array) and matching `files`. Set the optional `X-TapeStore-Mount` header to the `mountId` from `/api/info` to require the same tape mount. |
 | `PUT /api/file` | Commit a raw-byte upload at `path` immediately. Also supports `X-TapeStore-Mount`. |
 | `GET`, `POST`, `DELETE /api/sqlite` | List SQLite tables and page or edit rows. The browser docs give the key, revision, and value formats. |
@@ -295,3 +298,5 @@ The compatibility tests generate their archives under `bench/` with the deployed
 V9 binary tapes already use the current protocol and carrier. For UTF-8 and UTF-16LE V9 Braille tapes, Compact first writes a binary candidate, verifies its records and indexes, and publishes it at the original path by atomic replacement. The original is retained as a `.before-upgrade-*.bak` hard link. This step needs free space for the candidate and filesystem support for hard links and atomic replacement. After conversion, the ordinary workspace budget governs suffix packing. A carrier upgrade can succeed even when suffix packing has to defer.
 
 Opening a single aligned segment up to 8 MiB can read it in one pass and prepare up to 192 indexed text pages, with an 8 MiB decoded-page budget. This trades some open time for faster subsequent random lookups. Larger tapes and multi-segment tapes load pages on demand and retain up to eight decoded pages per active segment. Set `prefetchPages: false` on `TapeStore.open()` to open without read-ahead or page preparation. Full verification reads the tape and checks parity independently of the lookup cache.
+
+An HTTP byte range reduces the bytes sent to the client. TapeStore decodes and verifies the complete record before serving the range. Standalone frames larger than the block cache skip eager cache population, and referenced blocks are still loaded on demand.
