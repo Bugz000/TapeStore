@@ -4,6 +4,11 @@
 /references/
 *.tmp
 recovery.js
-tapey.tape.previous-1798643255912
 zip.js
 /tapestore-zpaq-100k-benchmark.zip
+
+# Tape archives and local maintenance files
+*.[tT][aA][pP][eE]
+*.[bB][iI][nN]
+*.[tT][aA][pP][eE].*
+*.[bB][iI][nN].*
