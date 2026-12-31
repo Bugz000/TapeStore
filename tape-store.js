@@ -3020,6 +3020,9 @@ class TapeStore {
 		}
 		if ((frame[5] & 3) === 3 && !this.dictionary) this._loadDictionary()
 		const readBlock = (offset, length) => this._readDedupeBlock(offset, length)
+		// Frames larger than the cache would evict their own blocks while warming it.
+		// Later references can still load the exact blocks they need from the tape.
+		const cacheBlock = frame.length <= this.blockCacheBytes ? (offset, block) => this._cacheDedupeBlock(offset, block) : undefined
 		const readPayload = frame.subarray(0, 4).equals(PAYLOAD_REFERENCE_MAGIC) ? (offset, length, pageOffset) => {
 			if (pageOffset >= 0) return pagePayload(this._cachedPage(offset, length), pageOffset)
 			const source = this._readRange(offset, length)
@@ -3027,7 +3030,7 @@ class TapeStore {
 			if ((source[5] & 3) === 3 && !this.dictionary) this._loadDictionary()
 			return decodeRecord(source, { frameOffset: offset }, readBlock, undefined, this.dictionary).data
 		} : undefined
-		return decodeRecord(frame, meta, readBlock, (offset, block) => this._cacheDedupeBlock(offset, block), this.dictionary, headerBytes, readPayload)
+		return decodeRecord(frame, meta, readBlock, cacheBlock, this.dictionary, headerBytes, readPayload)
 	}
 
 	rebuildIndex() {

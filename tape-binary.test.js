@@ -42,6 +42,21 @@ test('native rows and both preview modes represent identical stored bytes', () =
 	assert.deepEqual(Buffer.from(hex.replace(/\s/g, ''), 'hex'), bytes.subarray(0, 256))
 })
 
+test('a large read leaves the block cache available while later records can still resolve its blocks', () => {
+	const file = path.join(scratch, 'large-block-cache.tape')
+	const extended = Buffer.concat([payload, Buffer.from('additional bytes')])
+	const stats = TapeStore.bulkLoad(file, [{ path: 'first.bin', value: payload }, { path: 'second.bin', value: extended }], { compressionMethod: 'none' })
+	assert.ok(stats.deduplicated_blocks > 0)
+	const store = TapeStore.open(file, { readOnly: true, blockCacheBytes: 256 })
+	try {
+		assert.ok(store.get('first.bin').data.equals(payload))
+		assert.equal(store.blockCache.size, 0)
+		assert.ok(store.get('second.bin').data.equals(extended))
+		assert.ok(store.blockCacheUsed <= 256)
+		assert.equal(store.verify().affected_rows, 0)
+	} finally { store.close(false) }
+})
+
 test('native recovery handles corrupted metadata, inserted bytes, and removed rows', () => {
 	const { file, bytes } = fixture('resync')
 	const damaged = Buffer.from(bytes)
