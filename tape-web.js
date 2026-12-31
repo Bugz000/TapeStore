@@ -394,9 +394,16 @@ function run(args) {
 		process.exitCode = 1
 	})
 	server.listen(port, '127.0.0.1', () => console.log(`http://127.0.0.1:${server.address().port}/`))
-	const close = () => server.close()
-	process.once('SIGINT', close)
-	process.once('SIGTERM', close)
+	let stopping = false
+	const close = signal => {
+		if (stopping) return
+		stopping = true
+		process.exitCode = signal === 'SIGINT' ? 130 : 143
+		server.close()
+		server.closeAllConnections()
+	}
+	process.on('SIGINT', close)
+	process.on('SIGTERM', close)
 }
 
 if (require.main === module) {

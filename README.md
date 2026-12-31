@@ -14,6 +14,8 @@ node tape-web.js records.tape --create
 
 Open the printed address, usually [http://127.0.0.1:8787/](http://127.0.0.1:8787/). To open an existing tape, omit `--create`. To start in the tape picker, use `node tape-web.js --library ./archives`.
 
+Press Ctrl+C in the server terminal to close the Web UI. A maintenance operation already running finishes before the process exits.
+
 - **Tables** lets you find, save, merge, and delete JSON records or transfer them as NDJSON. Use **Batch edits** to review a set of changes before committing.
 - **Files** lets you upload folders, browse or search their contents, preview files, download, move, and delete them. Open a supported SQLite file to work with its tables and rows.
 - **Tape map** stays open beside every workspace view. Hover over a file or folder to isolate its stored rows. Opening a folder clears the selection. **Whole tape** returns to the first physical row. Scroll through the full tape while the viewer loads the nearby rows. Hover over a glyph or hex byte to see its owners. Choose **File bytes** to see the exact contents of one file in a shared compressed page.
@@ -148,6 +150,8 @@ node tape-db-cli.js records.tape tui
 ```
 
 One-shot `put`, `push`, `patch`, `delete`, and `batch` commands flush on success. Use `-` in place of a file to read standard input. `get` exits with status 2 for an absent document. In the TUI, `save first {"title":"A note"}` and `delete first` commit immediately. Use `put`, `patch`, `push`, or `stage-delete` with `staged`, `unstage`, and `flush` for batches. Type `help` for file upload and download, rename, settings, verification, repair, compaction, and `preview hex`. TUI commands that take a bare ID accept IDs without spaces. The Node and HTTP APIs support IDs with spaces.
+
+Press Ctrl+C in the TUI to exit and discard unflushed changes.
 
 #### Browser UI and Windows GUI
 

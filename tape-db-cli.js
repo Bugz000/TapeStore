@@ -54,7 +54,8 @@ compact [MiB]           Verify and compact within a workspace budget
 settings [JSON|reset]   Inspect, queue, or cancel maintenance settings
 flush                   Commit staged writes
 discard                 Discard staged writes
-quit                    Leave the workspace once writes are resolved`
+quit                    Leave the workspace once writes are resolved
+Ctrl+C                  Exit and discard unflushed changes`
 
 const print = value => console.log(JSON.stringify(value, null, 2))
 const parse = (value, fallback) => value === undefined || value === '' ? fallback : JSON.parse(value)
@@ -70,14 +71,32 @@ function readJson(file) {
 }
 
 async function tui(db) {
-	const lines = createInterface({ input: process.stdin, output: process.stdout, terminal: Boolean(process.stdin.isTTY) })
+	const input = process.stdin
+	const lines = createInterface({ input, output: process.stdout, terminal: Boolean(input.isTTY) })
 	let collection = db.collections()[0] || 'notes'
-	const prompt = () => { if (process.stdin.isTTY) { lines.setPrompt(`tape:${collection}${db.pending.size ? '*' : ''}> `); lines.prompt() } }
-	const quit = () => { lines.close() }
-	lines.on('SIGINT', quit)
+	let interrupted = false
+	const prompt = () => { if (input.isTTY) { lines.setPrompt(`tape:${collection}${db.pending.size ? '*' : ''}> `); lines.prompt() } }
+	const interrupt = () => {
+		interrupted = true
+		process.exitCode = 130
+		if (input.isTTY) process.stdout.write('\n')
+		lines.close()
+		if (!input.isTTY) input.destroy()
+	}
+	const onInput = chunk => {
+		if (typeof chunk === 'string' ? chunk.includes('\x03') : chunk.includes(3)) interrupt()
+	}
+	lines.on('SIGINT', interrupt)
+	process.on('SIGINT', interrupt)
+	if (!input.isTTY) input.prependListener('data', onInput)
+	lines.once('close', () => {
+		process.off('SIGINT', interrupt)
+		input.off('data', onInput)
+	})
 	console.log('TapeStore terminal. Type help for commands.')
 	prompt()
 	for await (const line of lines) {
+		if (interrupted) break
 		const [, command = '', rest = ''] = line.trim().match(/^(\S+)(?:\s+(.*))?$/) || []
 		const [, id, document] = rest.match(/^(\S+)(?:\s+(.*))?$/) || []
 		try {
@@ -132,7 +151,7 @@ async function tui(db) {
 	}
 	if (db.pending.size) {
 		console.error(`Terminal closed with ${db.pending.size} unflushed changes. They were discarded.`)
-		process.exitCode = 1
+		process.exitCode ||= 1
 	}
 }
 
