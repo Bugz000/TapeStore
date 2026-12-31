@@ -1,7 +1,9 @@
-carrier	bits_per_symbol	row_bytes	rows	file_bytes	change_vs_current_pct
+carrier	bits_per_symbol	mean_row_bytes	rows	file_bytes	change_vs_current_pct
 Eight-dot Braille UTF-16LE	8	258	5760	1486080	0.00
 Eight-dot Braille UTF-8	8	385	5760	2217600	49.22
 Six-dot Braille UTF-16LE	6	258	7680	1981440	33.33
 Six-dot Braille UTF-8	6	385	7680	2956800	98.97
 ASCII Base64	6	129	7680	990720	-33.33
+Octant blocks UTF-16LE	8	482.293	5760	2778010	86.94
+Octant blocks UTF-8	8	482.673	5760	2780199	87.08
 Raw binary	8	128	5760	737280	-50.39

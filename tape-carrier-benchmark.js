@@ -44,6 +44,24 @@ const sixBits = symbols.toString('base64').replace(/=+$/, '')
 const wrap = (value, blank) => value.match(/.{1,128}/g).map(row => row.padEnd(128, blank)).join('\n') + '\n'
 const asciiText = wrap(sixBits, 'A')
 const sixDotText = wrap(sixBits.replace(/./g, char => String.fromCharCode(0x2800 + alphabet.indexOf(char))), '\u2800')
+
+// Unicode orders U+1CD00–U+1CDE5 by the 2×4 mask, skipping patterns already encoded elsewhere.
+const reusedBlocks = new Map([
+	[0x00, 0x0020], [0x01, 0x1cea8], [0x02, 0x1ceab], [0x03, 0x1fb82], [0x05, 0x2598],
+	[0x0a, 0x259d], [0x0f, 0x2580], [0x14, 0x1fbe6], [0x28, 0x1fbe7], [0x3f, 0x1fb85],
+	[0x40, 0x1cea3], [0x50, 0x2596], [0x55, 0x258c], [0x5a, 0x259e], [0x5f, 0x259b],
+	[0x80, 0x1cea0], [0xa0, 0x2597], [0xa5, 0x259a], [0xaa, 0x2590], [0xaf, 0x259c],
+	[0xc0, 0x2582], [0xf0, 0x2584], [0xf5, 0x2599], [0xfa, 0x259f], [0xfc, 0x2586], [0xff, 0x2588]
+])
+let nextOctant = 0x1cd00
+const octants = Array.from({ length: 256 }, (_, mask) => String.fromCodePoint(reusedBlocks.get(mask) ?? nextOctant++))
+const octantValues = new Map(octants.map((glyph, value) => [glyph, value]))
+assert.equal(nextOctant, 0x1cde6)
+assert.equal(octantValues.size, 256)
+const octantRows = rows.map((_, i) => Array.from(binary.subarray(i * 128, (i + 1) * 128), byte => octants[byte]).join(''))
+const octantText = octantRows.join('\n') + '\n'
+fs.writeFileSync(path.join(output, 'first-10-rows-octants.txt'), octantRows.slice(0, 10).join('\n') + '\n', 'utf8')
+
 const cases = [
 	['Eight-dot Braille UTF-16LE', 8, 'utf16le', text],
 	['Eight-dot Braille UTF-8', 8, 'utf8', text],
@@ -51,7 +69,7 @@ const cases = [
 	['Six-dot Braille UTF-8', 6, 'utf8', sixDotText],
 	['ASCII Base64', 6, 'ascii', asciiText]
 ]
-const table = [['carrier', 'bits_per_symbol', 'row_bytes', 'rows', 'file_bytes', 'change_vs_current_pct']]
+const table = [['carrier', 'bits_per_symbol', 'mean_row_bytes', 'rows', 'file_bytes', 'change_vs_current_pct']]
 for (const [name, bits, encoding, rendered] of cases) {
 	const byteLength = Buffer.byteLength(rendered, encoding)
 	const rowCount = rendered.length / 129
@@ -60,6 +78,28 @@ for (const [name, bits, encoding, rendered] of cases) {
 		decodedText.replace(/[\u2800-\u283f]/g, glyph => alphabet[glyph.charCodeAt(0) - 0x2800])).slice(0, sixBits.length), 'base64')
 	assert(data.equals(symbols), `${name} changed the tape's symbol stream`)
 	table.push([name, bits, byteLength / rowCount, rowCount, byteLength, (100 * (byteLength / physical.length - 1)).toFixed(2)])
+}
+for (const encoding of ['utf16le', 'utf8']) {
+	const target = path.join(output, `octant-rows-${encoding}.txt`)
+	fs.writeFileSync(target, octantText, encoding)
+	const encoded = fs.readFileSync(target)
+	const decoded = encoded.toString(encoding).split('\n')
+	assert.equal(decoded.pop(), '')
+	assert.equal(decoded.length, rows.length)
+	const values = Buffer.allocUnsafe(binary.length)
+	for (const [i, row] of decoded.entries()) {
+		const glyphs = [...row]
+		assert.equal(glyphs.length, 128)
+		for (const [j, glyph] of glyphs.entries()) {
+			const value = octantValues.get(glyph)
+			assert(value !== undefined, 'unknown octant glyph')
+			values[i * 128 + j] = value
+		}
+	}
+	assert(values.equals(binary), 'octants did not preserve the tape symbol stream')
+	const meanRowBytes = Number((encoded.length / rows.length).toFixed(3))
+	table.push([`Octant blocks ${encoding === 'utf8' ? 'UTF-8' : 'UTF-16LE'}`, 8, meanRowBytes, rows.length, encoded.length,
+		(100 * (encoded.length / physical.length - 1)).toFixed(2)])
 }
 table.push(['Raw binary', 8, 128, rows.length, binary.length, (100 * (binary.length / physical.length - 1)).toFixed(2)])
 const report = table.map(row => row.join('\t')).join('\n') + '\n'
