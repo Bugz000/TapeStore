@@ -88,6 +88,8 @@ async function refresh() {
 	$('discard').disabled = state.readOnly || !info.staged
 	$('eject').disabled = !state.mounted
 	$('collection-area').hidden = !state.mounted
+	$('upgrade-binary').hidden = !state.mounted || info.row_encoding === 'binary'
+	$('upgrade-submit').disabled = !info.canCreate
 	for (const button of document.querySelectorAll('[data-tape]')) button.disabled = !state.mounted
 	for (const id of ['save', 'merge', 'remove', 'put', 'push', 'patch', 'stage-delete', 'compact', 'repair',
 		'queue-maintenance', 'cancel-maintenance', 'import', 'upload', 'upload-folder']) $(id).disabled = state.readOnly
@@ -99,6 +101,11 @@ async function refresh() {
 		return
 	}
 	if (switched) tapeMap.hovered = tapeMap.trace = null
+	if (switched || !$('upgrade-path').value) {
+		const source = info.libraryPath.startsWith('../') ? info.name : info.libraryPath
+		$('upgrade-path').value = source.replace(/\.(tape|bin)$/i, '') + '-recovered.bin'
+	}
+	$('upgrade-help').textContent = 'Write a verified binary tape and open it here. The source stays available. Recovery reports any files it cannot restore.'
 	if (switched || !tapeMap.results && !tapeMap.request) void showTapeMap()
 	const collections = await request('collections')
 	$('collections').replaceChildren(...collections.map(name => {
@@ -326,6 +333,7 @@ function renderTapeMap(scrollTop = $('map-rows').scrollTop) {
 		const runs = row.runs || [{ start: 0, end: length, kind: 'selected' }]
 		for (let start = 0; start < length; start += width) {
 			const line = element('div', undefined, 'map-line')
+			if (!bytes) line.dataset.missing = 'true'
 			line.dataset.row = index
 			line.dataset.start = start
 			if (row.offset !== null) line.title = (result.decoded ? 'File offset ' : 'Tape offset ') + '0x' + row.offset.toString(16).toUpperCase()
@@ -966,6 +974,7 @@ async function maintain(route, wait, summarize, input) {
 	$('operation-summary').textContent = wait
 	$('maintenance-result').textContent = ''
 	tapeMap.maintenance = true
+	tapeMap.trace = tapeMap.hovered = null
 	try {
 		const result = await maintenanceView.start(route, input, summarize)
 		tapeMap.maintenance = false
@@ -973,7 +982,20 @@ async function maintain(route, wait, summarize, input) {
 		$('maintenance-result').textContent = JSON.stringify(result, null, 2)
 		await refresh()
 		await Promise.all([showMaintenanceSettings(), showPreview()])
-		if (!tapeMap.trace?.capture) await showTapeMap()
+		if (!tapeMap.trace?.capture) {
+			if (tapeMap.trace?.range) await showTapeMap(tapeMap.trace)
+			else {
+				const affected = result.first_affected_row
+				if (Number.isSafeInteger(affected)) {
+					await showTapeMap(null, 0, Math.max(0, Math.floor((affected - 24) / 32) * 32))
+					if (wholeTape(tapeMap.results)) {
+						const { step, scale, viewport } = tapeScroll(tapeMap.results)
+						$('map-rows').scrollTop = Math.max(0, affected - viewport / 3) * step / scale
+						followWholeTapeScroll()
+					}
+				} else await showTapeMap(null)
+			}
+		}
 	} catch (error) {
 		tapeMap.maintenance = false
 		$('operation-summary').textContent = error.message
@@ -981,11 +1003,25 @@ async function maintain(route, wait, summarize, input) {
 		throw error
 	} finally { tapeMap.maintenance = false }
 }
-on('verify', () => maintain('verify', 'Verifying tape…', result => result.repairable ?
-	'Verified ' + result.verified_records.toLocaleString() + ' records. ' + (result.damaged_cells || 0) + ' damaged cells.' : 'Tape has unrecoverable damage.'))
-on('repair', () => maintain('repair', 'Repairing cells…', result => 'Repaired ' + result.repaired_rows + ' rows. ' + result.missing_rows + ' missing rows remain.'))
-on('compact', () => maintain('compact', 'Auditing and compacting tape…', result => result.changed ?
-	'Reclaimed ' + fileSize(result.reclaimed_bytes) + '. Repaired ' + result.repaired_rows + ' rows.' : result.deferred || 'No space reclaimed.', { workspaceBytes: workspaceBytes() }))
+on('verify', () => maintain('verify', 'Verifying tape…', result =>
+	'Verified ' + result.verified_records.toLocaleString() + ' records. ' + result.missing_rows + ' missing rows, ' +
+	result.damaged_rows + ' damaged rows, ' + result.damaged_cells + ' affected cells.' +
+	(result.unrecoverable_groups ? ' ' + result.unrecoverable_groups + ' groups exceed recovery capacity.' : '') +
+	(result.unreadable_records ? ' ' + result.unreadable_records + ' records are unreadable.' : '')))
+function repairOutcome(result) {
+	if (result.omitted_records) return 'Kept ' + result.records.toLocaleString() + ' files. ' +
+		result.omitted_records.toLocaleString() + ' files could not be recovered. The remaining tape verifies.'
+	if (result.layout_restored && !result.repaired_rows) return 'Rebuilt the tape. All files verify.'
+	return result.repaired_rows ? 'Restored ' + result.repaired_rows.toLocaleString() + ' rows. The tape verifies.' : 'The tape verifies without repairs.'
+}
+on('repair', () => maintain('repair', 'Repairing tape…', repairOutcome))
+on('compact', () => maintain('compact', 'Auditing and compacting tape…', result =>
+	repairOutcome(result) + (result.reclaimed_bytes ? ' Reclaimed ' + fileSize(result.reclaimed_bytes) + '.' : ' No space reclaimed.'),
+{ workspaceBytes: workspaceBytes() }))
+on('upgrade-binary', () => maintain('recover', 'Recovering a binary copy…', result =>
+	'Opened ' + result.opened + '. Verified ' + result.records.toLocaleString() + ' records.' +
+	(result.omitted_records ? ' ' + result.omitted_records + ' unreadable records omitted. See Technical details for their paths.' : ''),
+{ destination: value('upgrade-path') }), 'submit')
 on('maintenance-options', async () => {
 	const settings = Object.fromEntries(maintenanceControls().map(input => [input.name,
 		input.type === 'checkbox' ? input.checked : input.type === 'number' ? Number(input.value) : input.value]))

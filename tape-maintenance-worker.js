@@ -4,9 +4,9 @@ const { isMainThread, parentPort, Worker, workerData } = require('node:worker_th
 const { TapeStore } = require('./tape-store')
 const { captureRepairGroup } = require('./tape-map')
 
-function runMaintenance({ file, operation, workspaceBytes }, publish) {
+function runMaintenance({ file, operation, workspaceBytes, destination }, publish) {
 	return new Promise((resolve, reject) => {
-		const worker = new Worker(__filename, { workerData: { file, operation, workspaceBytes } })
+		const worker = new Worker(__filename, { workerData: { file, operation, workspaceBytes, destination } })
 		worker.on('message', message => {
 			if (message.type === 'progress') publish(message)
 			else if (message.type === 'result') resolve(message.result)
@@ -18,7 +18,7 @@ function runMaintenance({ file, operation, workspaceBytes }, publish) {
 }
 
 if (!isMainThread) {
-	const { file, operation, workspaceBytes } = workerData
+	const { file, operation, workspaceBytes, destination } = workerData
 	const started = performance.now()
 	let previous
 	let lastSent = -Infinity
@@ -39,12 +39,14 @@ if (!isMainThread) {
 	}
 	try {
 		progress({ phase: 'opening' })
-		store = TapeStore.open(file, { readOnly: operation === 'verify', prefetchPages: false })
+		store = TapeStore.open(file, { readOnly: operation === 'verify' || operation === 'recover',
+			recoverIndex: operation !== 'verify', prefetchPages: false })
 		let result
 		try {
 			const options = { workspaceBytes, progress, trace: true }
 			if (operation === 'verify') result = store.verify(options)
 			else if (operation === 'repair') result = store.repair(options)
+			else if (operation === 'recover') result = store.recoverBinary(destination, options)
 			else result = store.maintain(options)
 		} finally { store.close(false) }
 		parentPort.postMessage({ type: 'result', result })

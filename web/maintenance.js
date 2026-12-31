@@ -22,12 +22,13 @@ function makeMaintenanceView(element, fileSize, locate) {
 		relocate: 'Copying decoded journal bytes into place',
 		'destination-verified': 'Replacement bytes verified on disk',
 		truncate: 'Removing the unused tail and journal',
-		'commit-durable': 'New tape length synced to disk'
+		'commit-durable': 'New tape length synced to disk',
+		'recover-rows': 'Rebuilding the stored rows',
+		'recover-files': 'Copying individually verified files',
+		'recover-verifying': 'Verifying the recovered tape',
+		'recovery-installed': 'Repaired tape installed'
 	}
-	const events = []
-	let position = 0
-	let following = true
-	let playing = null
+	let elapsed
 	let animations = []
 	let displayedTransfer
 	let context = {}
@@ -38,21 +39,7 @@ function makeMaintenanceView(element, fileSize, locate) {
 		return byId('format').value === 'hex' ? bytes.join(' ') : bytes.map(byte => String.fromCharCode(0x2800 + parseInt(byte, 16))).join('')
 	}
 
-	function stopPlayback() {
-		clearInterval(playing)
-		playing = null
-		byId('replay').textContent = 'Replay'
-	}
-
-	function go(index, animate = true) {
-		position = Math.max(0, Math.min(events.length - 1, index))
-		const event = events[position]
-		if (!event) return
-		byId('controls').hidden = false
-		byId('prev').disabled = position === 0
-		byId('next').disabled = position === events.length - 1
-		byId('seek').max = events.length - 1
-		byId('seek').value = position
+	function render(event) {
 		byId('clock').textContent = event.elapsed !== undefined ? (event.elapsed / 1000).toFixed(2) + ' s' : ''
 		const details = []
 		if (event.groups !== undefined && event.total_groups !== undefined) details.push(event.groups + ' of ' + event.total_groups + ' groups')
@@ -63,6 +50,7 @@ function makeMaintenanceView(element, fileSize, locate) {
 				event.targets.length + ' cells')
 		}
 		if (event.phase === 'repair-durable' && event.omitted_groups) details.push(event.omitted_groups + ' further groups repaired without detailed animation')
+		if (event.phase === 'repair-durable' && event.reconstructed_rows) details.push('Rebuilding ' + event.reconstructed_rows + ' missing rows')
 		if (event.phase === 'plan') details.push(fileSize(event.region_bytes) + ' eligible from ' + address(event.destination), fileSize(event.workspace_bytes) + ' workspace')
 		if (event.phase === 'reserve') details.push(fileSize(event.temporary_bytes) + ' temporary space from ' + address(event.journal_offset))
 		if (event.phase === 'commit-durable') details.push(fileSize(event.reclaimed_bytes) + ' reclaimed', fileSize(event.tape_bytes) + ' final tape')
@@ -75,8 +63,8 @@ function makeMaintenanceView(element, fileSize, locate) {
 			progress.max = total
 			progress.value = event.bytes ?? event.groups
 		}
-		drawLayout(event.context)
-		drawTransfer(event.context.transfer, animate)
+		drawLayout(context)
+		drawTransfer(context.transfer, true)
 	}
 
 	function drawLayout({ plan, reserve, committed, staged = 0, relocated = 0 }) {
@@ -116,11 +104,7 @@ function makeMaintenanceView(element, fileSize, locate) {
 		if (!location || !locate) return
 		item.type = 'button'
 		item.title = 'Locate these bytes in the tape map'
-		item.onclick = () => {
-			stopPlayback()
-			following = false
-			locate(location)
-		}
+		item.onclick = () => locate(location)
 	}
 
 	function byteCard(title, hex, role, location) {
@@ -140,6 +124,7 @@ function makeMaintenanceView(element, fileSize, locate) {
 		const isRepair = event?.phase === 'repair-group'
 		const isCopy = event?.phase === 'relocate' && event.hex
 		byId('transfer').hidden = !isRepair && !isCopy
+		byId('format-label').hidden = !isRepair && !isCopy
 		if (!isRepair && !isCopy) return
 		const sources = byId('sources')
 		const targets = byId('targets')
@@ -186,50 +171,24 @@ function makeMaintenanceView(element, fileSize, locate) {
 	}
 
 	function push(event) {
+		if (event.elapsed !== undefined) elapsed = event.elapsed
 		if (event.phase === 'plan') context.plan = event
 		if (event.phase === 'reserve') context.reserve = event
 		if (['stage', 'seal', 'verified', 'seal-durable'].includes(event.phase)) context.staged = event.bytes
 		if (event.phase === 'relocate') context.relocated = event.bytes
 		if (event.phase === 'commit-durable') context.committed = true
 		if (event.phase === 'repair-group' || event.phase === 'relocate' && event.hex) context.transfer = event
-		if (events.length === 1024) { events.shift(); position = Math.max(0, position - 1) }
-		events.push({ ...event, context: { ...context } })
-		byId('seek').max = events.length - 1
-		if (following) go(events.length - 1)
-		else byId('next').disabled = position === events.length - 1
+		render(event)
 	}
 
-	function step(index) {
-		stopPlayback()
-		following = false
-		go(index)
-	}
-
-	byId('prev').onclick = () => step(position - 1)
-	byId('next').onclick = () => step(position + 1)
-	byId('seek').oninput = event => step(Number(event.target.value))
-	byId('format').onchange = () => go(position, false)
-	byId('follow').onclick = () => { stopPlayback(); following = true; go(events.length - 1) }
-	byId('replay').onclick = () => {
-		if (playing) { stopPlayback(); return }
-		following = false
-		go(0)
-		byId('replay').textContent = 'Pause replay'
-		playing = setInterval(() => {
-			if (position + 1 < events.length) go(position + 1)
-			else stopPlayback()
-		}, 850)
-	}
+	byId('format').onchange = () => drawTransfer(context.transfer, false)
 
 	async function start(operation, options, summary) {
-		stopPlayback()
-		events.length = 0
 		context = {}
-		position = 0
-		following = true
+		elapsed = undefined
 		byId('status').textContent = 'Starting maintenance…'
 		byId('clock').textContent = ''
-		byId('progress').hidden = byId('layout').hidden = byId('controls').hidden = true
+		byId('progress').hidden = byId('layout').hidden = true
 		drawTransfer(undefined, false)
 		try {
 			const response = await fetch('/api/maintenance/live', {
@@ -258,10 +217,10 @@ function makeMaintenanceView(element, fileSize, locate) {
 				}
 			} finally { reader.releaseLock() }
 			if (!result) throw new Error('Maintenance stream closed before a result arrived.')
-			push({ message: summary(result), elapsed: events.at(-1)?.elapsed })
+			render({ message: summary(result), elapsed })
 			return result
 		} catch (error) {
-			push({ message: error.message, elapsed: events.at(-1)?.elapsed })
+			render({ message: error.message, elapsed })
 			throw error
 		}
 	}

@@ -19,7 +19,7 @@ Press Ctrl+C in the server terminal to close the Web UI. A maintenance operation
 - **Tables** lets you find, save, merge, and delete JSON records or transfer them as NDJSON. Use **Batch edits** to review a set of changes before committing.
 - **Files** lets you upload folders, browse or search their contents, preview files, download, move, and delete them. Open a supported SQLite file to work with its tables and rows.
 - **Tape map** stays open beside every workspace view. Hover over a file or folder to isolate its stored rows. Opening a folder clears the selection. **Whole tape** returns to the first physical row. Scroll through the full tape while the viewer loads the nearby rows. Hover over a glyph or hex byte to see its owners. Choose **File bytes** to see the exact contents of one file in a shared compressed page.
-- **Maintenance** verifies, repairs, and compacts a tape. Watch real repair inputs, restored bytes, journal allocation, relocation, and the final commit as they happen. Click a parity input, reconstructed cell, or moved chunk to locate it in the tape map and see the affected files. Use **Replay** or scrub the timeline to inspect a step in Braille or hex. **Documentation → Anatomy of a tape** lets you build, damage, and recover a demo.
+- **Maintenance** verifies, repairs, and compacts a tape. **Compact** runs recovery automatically. **Repair** and **Compact** rebuild missing rows, preserve verified files, and report any losses. **Update to binary** opens a verified binary copy while keeping the original tape available.
 
 ### How it performed on 2,000 real files
 
@@ -130,7 +130,7 @@ try {
 | `index(collection, field)` | Build an equality index for this process. Writes in the collection invalidate it, and the next indexed query rebuilds it. It does not persist across openings. |
 | `importJSONL`, `exportJSONL` | Stream line-delimited JSON. Exports have `{id, document}` per line. Import accepts that shape or a bare document and commits in batches. An error can leave earlier batches committed. |
 | `getFile`, `putFile`, `deleteFile`, `listFiles` | Read or stage archive files outside the document namespace. Exact reads see staged changes. Directory listings show the committed view. |
-| `info`, `verify`, `repair`, `compact` | Inspect and verify the tape, repair known damaged slots, or compact a bounded suffix. Flush or discard before compaction. |
+| `info`, `verify`, `repair`, `compact` | Inspect and verify the tape, restore its recoverable data, or repair and compact it together. Flush or discard staged writes before repair or compaction. |
 | `maintenance`, `queueMaintenance` | Read applied and desired settings and workspace eligibility. Pass a settings object to queue changes, or `null` to cancel them. |
 
 Collection names are 1–64 letters, digits, dots, underscores, or hyphens, starting with a letter or digit. IDs support valid Unicode up to 512 UTF-8 bytes. Documents are capped at 8 MiB. Pending writes are capped at 64 MiB and 10,000 keys. Query pages are capped at 1,000 rows. Use batches for write-heavy workloads. Each flush adds a tape segment.
@@ -175,7 +175,7 @@ The server listens on loopback for one local user. Write requests under `/api/` 
 | `POST /api/batch`, `/api/transact` | Query `collection`, body `{operations: [...]}`. `batch` stages and `transact` flushes. |
 | `POST /api/get-many`, `/api/find`, `/api/aggregate`, `/api/index` | Query `collection`. Bodies use `ids`, the find/aggregate options, or `field`. |
 | `POST /api/flush`, `/api/discard`, `/api/verify`, `/api/repair` | No body. Verification reads committed data. |
-| `POST /api/maintenance/live` | Streams NDJSON progress and a final result for `{ "operation": "verify" }`, `"repair"`, or `"compact"`. Compaction accepts `workspaceBytes`. |
+| `POST /api/maintenance/live` | Streams NDJSON progress and a final result for `{ "operation": "verify" }`, `"repair"`, `"compact"`, or `"recover"`. Compaction accepts `workspaceBytes`. Recovery takes a new `destination` path within the library and opens the verified copy. |
 | `GET /api/staged`, `POST /api/unstage` | Review staged work or remove one staged key. |
 | `GET /api/maintenance` | Applied settings, desired settings and a suffix plan. Optional query parameter `workspace` is in bytes. |
 | `POST /api/maintenance-settings`, `/api/compact` | Queue a settings object or cancel with JSON `null`. Compact takes optional `{ "workspaceBytes": 67108864 }`. |
@@ -188,7 +188,7 @@ The server listens on loopback for one local user. Write requests under `/api/` 
 | `GET /api/preview` | First 1–200 rows, using `format=braille` or `format=hex`. |
 | `GET /api/tape-map` | Row bytes and annotated column spans. Use `from` for a zero-based position in whole-tape physical order. Optional `path` selects a file, with `directory=true` for a folder. Use `lens=decoded` for exact file bytes. |
 | `GET /api/tape-map/cell` | Inspect a zero-based `segment`, `sequence`, and `column`. Returns file owners for a data byte or for the entire group protected by a parity byte. Pass the map’s `revision` to check for a stale view. Use `next` as `offset` to page through owners. |
-| `GET /api/tape-map/range` | Locate a moved physical byte range using `start` and `length`. Returns the rows and affected files. Pass the replay’s `fingerprint` as `hash` to verify that the same row bytes are still there. |
+| `GET /api/tape-map/range` | Locate a moved physical byte range using `start` and `length`. Returns the rows and affected files. Pass the relocation event’s `fingerprint` as `hash` to verify that the same row bytes are still there. |
 
 For example in PowerShell, with the server running:
 
@@ -235,6 +235,7 @@ node tape-cli.js repair notes.tape
 node tape-cli.js compact notes.tape 64
 node tape-cli.js settings notes.tape '{"compressionMethod":"brotli","pageRecords":48}'
 node tape-cli.js migrate-binary legacy.tape converted.bin
+node tape-cli.js recover-binary damaged.tape recovered.bin
 ```
 
 Packing reads the source tree and records file bytes, relative paths and empty directories. It skips symbolic links and special files. Extract to a fresh destination to restore committed files and empty directories. Extraction defaults to exclusive file creation. Use `get` for stdout and `extract` for restoring binary files. `append` writes files under their basenames. `put` accepts an explicit virtual path. Documents stored through TapeDB use reserved encoded paths in a full archive extraction. Use NDJSON export for readable document interchange.
@@ -259,9 +260,9 @@ The raw binary experiment preserved all 128 bytes per row. The 1,486,080-byte UT
 
 The same benchmark renders those bytes as 2×4 Unicode octant blocks. Each byte maps to one block, with 128 blocks per row. Most octants cost four bytes in UTF-8 and UTF-16LE. The benchmark sample grew to 2,778,010 bytes in UTF-16LE and 2,780,199 bytes in UTF-8. Both encodings recovered the same raw bytes. The benchmark writes a ten-row UTF-8 octant sample alongside the binary files. A viewer can also draw the octants directly from those raw bytes. See the [Unicode octant chart](https://www.unicode.org/charts/PDF/Unicode-17.0/U170-1CC00.pdf).
 
-Each group protects 32 data cells with 16 Reed–Solomon cells. Up to 16 invalid cells in a group can be reconstructed when enough row metadata survives. The format interleaves neighboring groups to spread local damage. Row metadata and cells use CRC32. Record frames carry a 128-bit SHA-256 prefix and the index carries a full SHA-256 digest. `repair` audits the tape and patches only recoverable bytes in known physical slots. It reports physically deleted or displaced slots it cannot restore without moving data. `rebuild-index` is an explicit salvage rewrite. It reconstructs files, empty directories and deletion markers from frames and keeps the original as a backup.
+Each group protects 32 data cells with 16 Reed–Solomon parity cells. Up to 16 invalid cells in a group can be reconstructed when enough row metadata survives. Groups are interleaved in physical windows of up to 16 groups, spreading consecutive row damage across multiple parity groups. Row metadata and cells use CRC32. Record frames carry a 128-bit SHA-256 prefix and the index carries a full SHA-256 digest. Verify counts missing rows, damaged rows, and affected cells separately. Repair patches recoverable physical slots and continues checking later groups when one exceeds parity capacity.
 
-Parity is enabled by default. Use `--no-parity` to create an archive with checksums alone, or `{ redundancy: false }` through the library. Use `migrate-binary` or `TapeStore.migrateBinary(source, destination)` for a healthy legacy tape. Migration streams through a bounded buffer, verifies both versions, and publishes the new path while preserving the source. The destination filesystem must support hard links for exclusive publication. `migrate-utf16le` remains available for converting UTF-8 Braille to UTF-16LE Braille.
+Parity is enabled by default. Use `--no-parity` to create an archive with checksums alone, or `{ redundancy: false }` through the library. Use `migrate-binary` or `TapeStore.migrateBinary(source, destination)` for a healthy legacy tape. Use `recover-binary` or `TapeStore.recoverBinary(destination)` on an open store for a damaged tape. Recovery preserves every segment and index when parity can reconstruct the full stream. If a data region exceeds parity capacity, recovery copies independently verified files and reports the omitted paths. It can rebuild an unreadable index when the record frame stream can still be scanned. Both operations verify the binary output before publishing a new path and preserve the source. The destination filesystem must support hard links for exclusive publication. `migrate-utf16le` remains available for converting UTF-8 Braille to UTF-16LE Braille.
 
 On a healthy tape, opening probes segment boundaries and loads their compressed indexes. Scans and verification use bounded read windows and seek directly within those windows. Appending writes a new segment and leaves prior tape bytes intact. It uses bounded 128-byte block references within the segment. A small protected binary transaction consumes at least one 2,048-byte group. A process interruption during the final ordinary append copy can leave an incomplete segment. A segment's packed source is limited to just under 1 TiB. Its index and memory can impose lower limits.
 
@@ -273,7 +274,9 @@ New writes default to Brotli quality 6 for pages and standalone records. Set `co
 
 The default workspace is 64 MiB, with an 8 MiB source suffix limit. The Web UI shows the eligible region and the journal growth bound. After verifying the candidate, TapeStore writes a Reed–Solomon-protected redo region and seal inside the tape. Once the seal is durable it writes and verifies the destination, then truncates the journal and obsolete suffix. A writable open resumes a sealed transaction after interruption. Keep a single writer and reopen independent readers after compaction.
 
-The live view receives events from a maintenance worker while the same production engine writes and verifies the tape. Repair events include the actual parity stripe inputs, an intact data sample, and the reconstructed 32-byte cells. Reed–Solomon uses those inputs to compute the restored bytes. The compaction view shows measured journal allocation, decoded relocation samples, destination offsets, verification, and the durable final size. Repair links open captured rows from the time of repair. Relocation links open the destination on the mounted tape and check its recorded fingerprint. The trace keeps its most recent 1,024 events and includes byte-level details for the first 64 repaired groups. Replay controls only the view.
+Repairing a deleted row can shift the entire remaining archive. Repair and Compact automatically handle that case by writing a candidate in the same encoding, verifying it, backing up the old tape, and replacing the active path. If damage exceeds parity, the candidate contains the independently verified files and the operation reports any losses. This structural repair needs temporary disk space for the candidate. Ordinary compaction continues to use the bounded in-place suffix transaction.
+
+The live view receives events from a maintenance worker while the production engine writes and verifies the tape. It shows actual parity inputs, reconstructed cells, and compaction writes as they happen. The result reports which files were restored or lost.
 
 Queued settings are tape records. The Web UI controls codec, level, page record limit, structural encodings, deduplication and parity. The Balanced preset uses Brotli quality 6. Previously saved maintenance settings remain authoritative until a new setting is queued. A partial suffix pass keeps whole-tape settings pending. A pass that would expand the selected region or exceed the workspace reports deferral. `node --test tape-maintenance.test.js` exercises actual process exits, journal corruption, tail reclamation, settings and legacy migration.
 

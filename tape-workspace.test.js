@@ -351,7 +351,6 @@ test('live repair and compaction report the real parity bytes, replacement offse
 	assert.equal(compact.find(event => event.phase === 'commit-durable').tape_bytes, final.length)
 	assert.equal(compact.at(-1).result.reclaimed_bytes, original.length - final.length)
 	assert.equal((await call('/api/info')).result.tape_bytes, final.length)
-	const traces = [...repair.filter(event => event.type === 'progress'), ...compact]
 	const nodes = new Map()
 	const create = (tag, text) => ({
 		tag, textContent: text, value: 'braille', children: [], style: {}, dataset: {},
@@ -361,26 +360,64 @@ test('live repair and compaction report the real parity bytes, replacement offse
 	})
 	const document = { getElementById(id) { if (!nodes.has(id)) nodes.set(id, create()); return nodes.get(id) } }
 	const traceScript = fs.readFileSync(path.join(__dirname, 'web', 'maintenance.js'), 'utf8')
+	let feed
+	const stream = new ReadableStream({ start(controller) { feed = controller } })
 	const view = vm.runInNewContext(traceScript + '\nmakeMaintenanceView', {
-		document, TextDecoder, matchMedia: () => ({ matches: false }), clearInterval, setInterval,
-		fetch: async () => new Response(traces.map(event => JSON.stringify(event)).join('\n') + '\n')
+		document, TextDecoder, matchMedia: () => ({ matches: false }), fetch: async () => new Response(stream)
 	})
 	let selected
-	await view(create, String, location => { selected = location }).start('compact', {}, () => 'Done')
-	const seek = phase => nodes.get('trace-seek').oninput({ target: { value: traces.findIndex(event => event.phase === phase) } })
-	seek('repair-group')
+	const started = view(create, String, location => { selected = location }).start('compact', {}, () => 'Done')
+	const publish = async event => {
+		feed.enqueue(Buffer.from(JSON.stringify(event) + '\n'))
+		await new Promise(resolve => setImmediate(resolve))
+	}
+	await publish(reconstruction)
 	const input = nodes.get('trace-sources').children[0]
 	assert.equal(input.tag, 'button')
 	input.onclick()
 	assert.equal(JSON.stringify(selected.capture.rows), JSON.stringify(capture.rows))
 	assert.equal(selected.column, source.column)
-	seek('relocate')
+	await publish(relocated)
 	nodes.get('trace-targets').children[0].onclick()
 	assert.equal(selected.range.start, relocated.destination)
 	assert.equal(selected.range.hash, relocated.fingerprint)
+	await publish(compact.at(-1))
+	feed.close()
+	await started
 	await call('/api/put?collection=notes&id=pending', { method: 'POST', json: { document: { value: true } } })
 	await call('/api/maintenance/live', { method: 'POST', json: { operation: 'compact' }, status: 409 })
 	assert.equal(decode((await live('verify')).result).at(-1).result.repairable, true)
+})
+
+test('live verification refreshes the damaged tape map and upgrade opens a verified binary copy', async context => {
+	const { call, directory } = await workspace(context)
+	const binary = path.join(directory, 'fixture.bin')
+	const legacy = path.join(directory, 'legacy.tape')
+	const payload = require('node:crypto').randomBytes(7000)
+	const build = TapeStore.bulkLoad(binary, [{ path: 'payload.bin', value: payload }], { compressionMethod: 'none', dictionary: false })
+	fs.writeFileSync(legacy, TapeStore.preview(binary, build.rows), 'utf8')
+	await call('/api/tape/open', { method: 'POST', json: { path: 'legacy.tape' } })
+	const oldMap = (await call('/api/tape-map?rows=192')).result
+	const original = fs.readFileSync(legacy)
+	const start = 385 * 6
+	const damaged = Buffer.concat([original.subarray(0, start), original.subarray(start + 385)])
+	fs.writeFileSync(legacy, damaged)
+	const maintain = async json => (await call('/api/maintenance/live', { method: 'POST', json })).result.trim().split('\n').map(JSON.parse).at(-1)
+	const verified = await maintain({ operation: 'verify' })
+	assert.equal(verified.result.missing_rows, 1)
+	assert.equal(verified.result.damaged_cells, 3)
+	const map = (await call('/api/tape-map?rows=192')).result
+	assert.notEqual(map.revision, oldMap.revision)
+	assert.equal(map.rows.find(row => row.sequence === 6).hex, null)
+	const upgrade = await maintain({ operation: 'recover', destination: 'upgraded.bin' })
+	assert.equal(upgrade.result.opened, 'upgraded.bin')
+	assert.equal(upgrade.result.recovered_rows, 1)
+	assert.deepEqual(fs.readFileSync(legacy), damaged)
+	const current = (await call('/api/info')).result
+	assert.equal(current.name, 'upgraded.bin')
+	assert.equal(current.row_encoding, 'binary')
+	assert.equal((await call('/api/tape-map?rows=192')).result.rows.some(row => row.hex === null), false)
+	assert.equal((await maintain({ operation: 'verify' })).result.affected_rows, 0)
 })
 
 test('read-only mode blocks mutations and the docs serve the isolated anatomy lab', async context => {
@@ -396,7 +433,7 @@ test('read-only mode blocks mutations and the docs serve the isolated anatomy la
 	assert.match(lab.result, /128 bytes/)
 	assert.match(lab.headers.get('Content-Security-Policy'), /^sandbox allow-scripts allow-downloads;/)
 	assert.doesNotMatch((await call('/app.js')).result, /window\.confirm\(/)
-	assert.match((await call('/maintenance.js')).result, /Pause replay/)
+	assert.doesNotMatch(page.result, /id="trace-(?:replay|seek|follow)"/)
 })
 
 test('the Web UI exits on Ctrl+C even when an HTTP client is holding a partial request', { timeout: 10000 }, async context => {

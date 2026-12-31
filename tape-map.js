@@ -162,7 +162,8 @@ function drawRow(part, { segment, sequence, group, stripe, spans }, geometry) {
 	const offset = part._rowOffset(sequence)
 	const raw = Buffer.alloc(part.rowLayout.bytes)
 	const symbols = offset >= 0 && fs.readSync(part.fd, raw, 0, raw.length, offset) === raw.length ? geometry.symbols(raw) : null
-	const parsed = symbols && TapeStore._parseRow(raw, offset)
+	const meta = symbols && TapeStore._parseRow(raw, offset)
+	const parsed = meta?.rowSequence === sequence && part._sameSegment(meta) ? meta : null
 	const damaged = parsed ? [!parsed.data[0], !parsed.data[1], !parsed.thirdCell] : [true, true, true]
 	const logicalStart = group * groupBytes + stripe * rowDataBytes
 	const marks = Array.from({ length: width }, (_, column) => column < cellBytes ? 'data'

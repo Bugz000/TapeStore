@@ -123,8 +123,13 @@
         <article class="panel"><div id="change-results" class="results"></div><button id="more-changes" type="button" hidden>More changes</button></article>
       </section>
       <section id="maintenance" class="view" aria-labelledby="maintenance-title" hidden>
-        <div class="view-head"><h1 id="maintenance-title">Maintenance</h1><div class="inline wrap"><button id="verify" type="button">Verify tape</button><button id="repair" type="button">Repair cells</button><button id="compact" class="primary" type="button">Compact tape</button></div></div>
+        <div class="view-head"><h1 id="maintenance-title">Maintenance</h1><div class="inline wrap"><button id="verify" type="button">Verify tape</button><button id="repair" type="button">Repair tape</button><button id="compact" class="primary" type="button">Compact tape</button></div></div>
         <div id="metrics" class="metrics"></div>
+        <form id="upgrade-binary" class="panel">
+          <h2>Binary recovery copy</h2>
+          <p id="upgrade-help" class="empty"></p>
+          <div class="inline wrap"><label>Destination<input id="upgrade-path" required></label><button id="upgrade-submit" type="submit">Update to binary</button></div>
+        </form>
         <article class="panel maintenance-live" aria-labelledby="maintenance-live-title">
           <div class="inline between"><h2 id="maintenance-live-title">Live maintenance</h2><span id="trace-clock" class="trace-clock"></span></div>
           <p id="trace-status" role="status">Run a repair or compaction to see the tape change.</p>
@@ -138,12 +143,7 @@
             <div id="trace-flow" class="trace-flow" aria-hidden="true"></div>
             <div class="trace-bank"><h3 id="trace-target-title">Destination</h3><div id="trace-targets"></div></div>
           </div>
-          <div id="trace-controls" class="inline wrap trace-controls" hidden>
-            <button id="trace-prev" type="button">Previous event</button><button id="trace-next" type="button">Next event</button>
-            <button id="trace-replay" type="button">Replay</button><button id="trace-follow" type="button">Follow live</button>
-            <label>Byte view<select id="trace-format"><option value="braille">Braille</option><option value="hex">Hex</option></select></label>
-            <label>Timeline<input type="range" id="trace-seek" min="0" max="0" value="0"></label>
-          </div>
+          <label id="trace-format-label" class="trace-format-label" hidden>Byte view<select id="trace-format"><option value="braille">Braille</option><option value="hex">Hex</option></select></label>
         </article>
         <article class="panel">
           <h2>Archive settings</h2>
