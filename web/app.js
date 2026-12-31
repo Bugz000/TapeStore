@@ -273,7 +273,7 @@ on('maintenance-options', async () => {
 on('cancel-maintenance', async () => { await post('maintenance-settings', null); await showMaintenanceSettings() })
 on('plan-maintenance', () => showMaintenanceSettings(false))
 on('maintenance-profile', () => {
-	const preset = { fast: ['deflate', 1, 24, false, false], balanced: ['brotli', 4, 24, true, false], dense: ['best', 7, 48, true, true] }[value('maintenance-profile')]
+	const preset = { fast: ['deflate', 1, 24, false, false], balanced: ['brotli', 6, 24, true, false], dense: ['best', 7, 48, true, true] }[value('maintenance-profile')]
 	if (!preset) return
 	const controls = $('maintenance-options').elements
 	const [codec, level, records, deduplicate, delta] = preset

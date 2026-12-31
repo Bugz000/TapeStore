@@ -75,6 +75,30 @@ test('canonical geometry, exact physical accounting and preserved legacy migrati
 	} finally { store.close(false) }
 })
 
+test('default Brotli writes match explicit quality 6 in pages and standalone frames', () => {
+	const records = Array.from({ length: 48 }, (_, i) => ({ path: `data/${String(i).padStart(2, '0')}.txt`,
+		value: `${i} TapeStore uses independent pages and exact recovery. `.repeat(18) }))
+	for (const pagePacking of [true, false]) {
+		const implicit = path.join(scratch, `quality-default-${pagePacking}.tape`)
+		const explicit = path.join(scratch, `quality-6-${pagePacking}.tape`)
+		const options = { pagePacking, segmentId: 10 }
+		const result = TapeStore.bulkLoad(implicit, records, options)
+		TapeStore.bulkLoad(explicit, records, { ...options, compressionLevel: 6 })
+		assert.equal(result.compression_method, 'brotli')
+		assert.equal(result.compression_level, 6)
+		assert.equal(result.pages > 0, pagePacking)
+		assert(fs.readFileSync(implicit).equals(fs.readFileSync(explicit)))
+		const store = TapeStore.open(implicit)
+		try {
+			assert.equal(store.maintenanceSettings().desired.compressionLevel, 6)
+			assert(store.verify().repairable)
+			assert.deepEqual([...store.scan()].map(record => record.data.toString()), records.map(record => record.value))
+		} finally { store.close(false) }
+	}
+	const control = path.join(scratch, 'quality-4.tape')
+	assert.equal(TapeStore.bulkLoad(control, records, { compressionLevel: 4 }).compression_level, 4)
+})
+
 test('compaction repairs live damage, deduplicates different paths and survives deletion of a canonical path', () => {
 	const { file, expected } = fixture('dedupe')
 	const store = TapeStore.open(file)

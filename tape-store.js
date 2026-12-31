@@ -59,7 +59,8 @@ const MAX_MAINTENANCE_WORKSPACE = 256 * 1024 * 1024
 const MAINTENANCE_PATH = '@tapestore/settings.json'
 const MAINTENANCE_ID = 'TapeStore maintenance settings v1'
 const MAINTENANCE_CONTENT_TYPE = 'application/vnd.tapestore.settings+json'
-const MAINTENANCE_DEFAULTS = Object.freeze({ compressionMethod: 'brotli', compressionLevel: 4, pageRecords: 24,
+const DEFAULT_BROTLI_QUALITY = 6
+const MAINTENANCE_DEFAULTS = Object.freeze({ compressionMethod: 'brotli', compressionLevel: DEFAULT_BROTLI_QUALITY, pageRecords: 24,
 	deduplicateRecords: true, deltaRecords: false, deduplicateBlocks: true, jsonColumnPages: true, binaryHexPages: true, pagePathReferences: true,
 	redundancy: true })
 
@@ -446,7 +447,7 @@ function packHexPath(value, payload) {
 	return { bytes: Buffer.concat(parts), payloadOffset }
 }
 
-function encodeRecord(record, sequence, compressionLevel = 9, compressionMethod = 'brotli', dedupeState = null) {
+function encodeRecord(record, sequence, compressionLevel, compressionMethod, dedupeState = null) {
 	const data = Buffer.isBuffer(record.value) ? record.value : Buffer.from(typeof record.value === 'string' ? record.value : JSON.stringify(record.value))
 	const id = Buffer.from(String(record.id == null ? record.path : record.id), 'utf8')
 	const virtualPath = Buffer.from(safeVirtualPath(record.path), 'utf8')
@@ -1232,11 +1233,13 @@ class TapeStore {
 			throw new Error('dedupe limits must be nonnegative safe integers')
 		}
 		const dedupe = { map: new Map(), maxEntries: maxDedupeEntries, maxRecordBytes: maxDedupeRecordBytes, maxBackrefBytes, compactPaths: options.compactPaths !== false, frameOffset: 0, skippedLargeRecords: 0 }
-		const pagePacking = options.pagePacking !== false && options.compressionMethod !== 'none'
+		const compressionMethod = options.compressionMethod || 'brotli'
+		const compressionLevel = options.compressionLevel ?? (compressionMethod === 'brotli' ? DEFAULT_BROTLI_QUALITY : 4)
+		const pagePacking = options.pagePacking !== false && compressionMethod !== 'none'
 		const directoryPages = options.pageDirectory !== false && options.compactPageRecords !== false
 		const maxPageRecords = directoryPages ? MAX_DIRECTORY_PAGE_RECORDS : MAX_PAGE_RECORDS
 		const pageRecordLimit = Math.max(2, Math.min(maxPageRecords, Math.floor(Number(options.pageRecords) || MAX_PAGE_RECORDS)))
-		return { absolute, sourceSpool, sourceFd, options, entries: [], frameOffset: 0, sequence: 0, rawBytes: 0, recordCount: 0, previousPath: null,
+		return { absolute, sourceSpool, sourceFd, options, compressionMethod, compressionLevel, entries: [], frameOffset: 0, sequence: 0, rawBytes: 0, recordCount: 0, previousPath: null,
 			dedupe, frameMetadataBytes: 0, standaloneMetadataBytes: 0, dictionaryBytes: 0, staging: pagePacking ? null : [],
 			pagePacking, directoryPages, pageRecordLimit, page: [], pageBytes: 0, pagesWritten: 0, pageRawBytes: 0, pagePackedBytes: 0,
 			directoryPagesWritten: 0, jsonColumnPages: 0, pagePathReferences: 0,
@@ -1293,8 +1296,7 @@ class TapeStore {
 		const raw = Buffer.concat(pieces)
 		const rawLength = raw.length
 		if (rawLength > MAX_PAGE_BYTES) return fallback()
-		const level = context.options.compressionLevel ?? 4
-		const method = context.options.compressionMethod || 'brotli'
+		const { compressionLevel: level, compressionMethod: method } = context
 		let packed = compressRaw(raw, level, method)
 		let flags = compact ? PAGE_COMPACT_RECORDS | PAGE_FULL_DIGEST : 0
 		const binary = context.options.binaryHexPages === false ? null : packQuotedHex(raw)
@@ -1365,8 +1367,7 @@ class TapeStore {
 		const rawLength = directory.length + records.reduce((sum, { data }) => sum + data.length, 0)
 		if (rawLength > MAX_PAGE_BYTES) return false
 		const raw = Buffer.concat([directory, ...records.map(record => record.data)], rawLength)
-		const level = context.options.compressionLevel ?? 4
-		const method = context.options.compressionMethod || 'brotli'
+		const { compressionLevel: level, compressionMethod: method } = context
 		const compress = bytes => compressRaw(bytes, level, method)
 		let packed = compress(raw)
 		let flags = 0
@@ -1415,9 +1416,7 @@ class TapeStore {
 		if (!context.staging) return
 		const records = context.staging
 		context.staging = null
-		const options = context.options
-		const method = options.compressionMethod || 'brotli'
-		const level = options.compressionLevel ?? 4
+		const { options, compressionLevel: level, compressionMethod: method } = context
 		if (options.dictionary !== false && method !== 'none' && records.length >= 8) {
 			const dictionary = trainDictionary(records)
 			if (dictionary.length) {
@@ -1458,7 +1457,7 @@ class TapeStore {
 		context.dedupe.frameOffset = context.frameOffset
 		const sequence = item.sequence == null ? context.sequence++ : item.sequence
 		const encoded = TapeStore._encodeAlias(context, item, sequence) || encodeRecord({ ...item, value }, sequence,
-			context.options.compressionLevel ?? 4, context.options.compressionMethod || 'brotli', context.dedupe)
+			context.compressionLevel, context.compressionMethod, context.dedupe)
 		if (encoded.frame.length > (context.options.maxRecordBytes || 256 * 1024 * 1024)) throw new Error('record exceeds maxRecordBytes')
 		checkSpool(context, encoded.frame.length)
 		writeAll(context.sourceFd, encoded.frame, null)
@@ -1485,7 +1484,7 @@ class TapeStore {
 		const candidates = [...new Set(item.payloadKeys.map(key => context.whole.get(key)).filter(Boolean))]
 		if (!candidates.length) return null
 		const alias = encodeRecord(item, sequence, 0, 'none', { compactPaths: context.options.compactPaths })
-		const alternative = compressRaw(alias.data, context.options.compressionLevel ?? 4, context.options.compressionMethod || 'brotli', context.dedupe.dictionary)
+		const alternative = compressRaw(alias.data, context.compressionLevel, context.compressionMethod, context.dedupe.dictionary)
 		if (alternative.stored.length <= 11) return null
 		const read = (offset, length) => {
 			const bytes = Buffer.allocUnsafe(length)
@@ -1627,6 +1626,7 @@ class TapeStore {
 			context.sourceFd = null
 			const result = {
 				records: context.recordCount, raw_bytes: context.rawBytes, tape_bytes: tapeBytes, rows: rowCount, groups: groupCount,
+				compression_method: context.compressionMethod, compression_level: context.compressionLevel,
 				frame_metadata_bytes: context.frameMetadataBytes, packed_index_bytes: indexBlock.length, dictionary_bytes: context.dictionaryBytes,
 				packed_payload_bytes: indexOffset - context.standaloneMetadataBytes - context.dictionaryBytes - context.pagesWritten * FRAME_HEADER_BYTES,
 				row_encoding: layout.encoding, row_bytes: rowBytes,
