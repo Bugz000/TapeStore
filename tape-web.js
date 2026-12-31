@@ -10,6 +10,7 @@ const { TapeDB, TapeDBError } = require('./tape-db')
 const { postgrest } = require('./tape-postgrest')
 const { TapeStore } = require('./tape-store')
 const { browseSQLite, editSQLite } = require('./tape-sqlite')
+const { runMaintenance } = require('./tape-maintenance-worker')
 
 const EDIT_LIMIT = 12 * 1024 * 1024
 const IMPORT_LIMIT = 32 * 1024 * 1024
@@ -18,6 +19,7 @@ const assets = {
 	'/docs': ['docs.html', 'text/html; charset=utf-8'],
 	'/docs/anatomy': ['anatomy.html', 'text/html; charset=utf-8'],
 	'/app.js': ['app.js', 'text/javascript; charset=utf-8'],
+	'/maintenance.js': ['maintenance.js', 'text/javascript; charset=utf-8'],
 	'/style.css': ['style.css', 'text/css; charset=utf-8']
 }
 
@@ -228,6 +230,7 @@ function makeServer(db, { library = db ? path.dirname(db.store.filePath) : proce
 	let tape = db
 	let writes = Promise.resolve()
 	let activeRequests = 0
+	let maintenanceRunning = false
 	const status = () => tape ? { ...tape.info(), attached: true, name: path.basename(tape.store.filePath),
 		libraryPath: path.relative(root, tape.store.filePath).split(path.sep).join('/') } : { attached: false, readOnly: true, staged: 0 }
 	const server = http.createServer({ requestTimeout: 30000 }, async (request, response) => {
@@ -257,6 +260,7 @@ function makeServer(db, { library = db ? path.dirname(db.store.filePath) : proce
 						return send(response, { root, directory: path.relative(root, directory).split(path.sep).join('/'),
 							entries: entries.slice(offset, offset + 200), next: offset + 200 < entries.length ? offset + 200 : null, canCreate: !readOnly })
 					}
+					if (maintenanceRunning) throw new TapeDBError('wait for tape maintenance to finish', 409)
 					if (['POST /api/tape/open', 'POST /api/tape/create', 'POST /api/tape/eject'].includes(key)) {
 						const eject = key.endsWith('/eject')
 						const create = key.endsWith('/create')
@@ -283,6 +287,34 @@ function makeServer(db, { library = db ? path.dirname(db.store.filePath) : proce
 						return send(response, status(), create ? 201 : 200)
 					}
 					if (!tape) throw new TapeDBError('open a tape first', 409)
+					if (key === 'POST /api/maintenance/live') {
+						const { operation, workspaceBytes } = (await jsonBody(request)) || {}
+						if (!['verify', 'repair', 'compact'].includes(operation)) throw new TapeDBError('choose verify, repair, or compact', 400)
+						if (workspaceBytes !== undefined && (!Number.isSafeInteger(workspaceBytes) || workspaceBytes < 256 * 1024 || workspaceBytes > 256 * 1024 ** 2))
+							throw new TapeDBError('workspace must be between 256 KiB and 256 MiB', 400)
+						if (activeRequests) throw new TapeDBError('wait for the current tape request to finish', 409)
+						const { store, pending } = tape
+						if (operation !== 'verify' && store.readOnly) throw new TapeDBError('the tape is read-only', 403)
+						if (operation !== 'verify' && pending.size) throw new TapeDBError('commit or discard staged changes before maintenance', 409)
+						maintenanceRunning = true
+						response.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8' })
+						response.flushHeaders()
+						const publish = event => { if (!response.destroyed) response.write(JSON.stringify(event) + '\n') }
+						try {
+							const result = await runMaintenance({ file: store.filePath, operation, workspaceBytes }, publish)
+							if (operation !== 'verify' && !store.closed) store._reload()
+							publish({ type: 'result', result })
+						} catch (error) {
+							if (operation !== 'verify' && !store.closed) {
+								try { store._reload() } catch { /* Report the original maintenance error. */ }
+							}
+							publish({ type: 'error', error: error.message })
+						} finally {
+							maintenanceRunning = false
+							response.end()
+						}
+						return
+					}
 					activeRequests++
 					try {
 						return await (rest ? postgrest(tape, request, response, url, { jsonBody, send }) : route(tape, request, response, url))

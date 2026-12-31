@@ -17,7 +17,7 @@ Open the printed address, usually [http://127.0.0.1:8787/](http://127.0.0.1:8787
 - **Tables** lets you find, save, merge, and delete JSON records or transfer them as NDJSON. Use **Batch edits** to review a set of changes before committing.
 - **Files** lets you upload folders, browse or search their contents, preview files, download, move, and delete them. Open a supported SQLite file to work with its tables and rows.
 - **Tape map** highlights the stored bytes for the file or folder you hover over. Green shows the selected data, violet shows shared bytes, and pink shows its recovery parity. Hover over a Braille glyph or hex byte to see the files that use it. Hover over parity to see the files protected by its group.
-- **Maintenance** verifies, repairs, and compacts a tape. Archive settings control future maintenance. **Documentation → Anatomy of a tape** lets you build, damage, and recover a demo in the browser.
+- **Maintenance** verifies, repairs, and compacts a tape. Watch real repair inputs, restored bytes, journal allocation, relocation, and the final commit as they happen. Use **Replay** or scrub the timeline to inspect a step in Braille or hex. **Documentation → Anatomy of a tape** lets you build, damage, and recover a demo.
 
 ### How it performed on 2,000 real files
 
@@ -171,6 +171,7 @@ The server listens on loopback for one local user. Write requests under `/api/` 
 | `POST /api/batch`, `/api/transact` | Query `collection`, body `{operations: [...]}`. `batch` stages and `transact` flushes. |
 | `POST /api/get-many`, `/api/find`, `/api/aggregate`, `/api/index` | Query `collection`. Bodies use `ids`, the find/aggregate options, or `field`. |
 | `POST /api/flush`, `/api/discard`, `/api/verify`, `/api/repair` | No body. Verification reads committed data. |
+| `POST /api/maintenance/live` | Streams NDJSON progress and a final result for `{ "operation": "verify" }`, `"repair"`, or `"compact"`. Compaction accepts `workspaceBytes`. |
 | `GET /api/staged`, `POST /api/unstage` | Review staged work or remove one staged key. |
 | `GET /api/maintenance` | Applied settings, desired settings and a suffix plan. Optional query parameter `workspace` is in bytes. |
 | `POST /api/maintenance-settings`, `/api/compact` | Queue a settings object or cancel with JSON `null`. Compact takes optional `{ "workspaceBytes": 67108864 }`. |
@@ -266,6 +267,8 @@ New writes default to Brotli quality 6 for pages and standalone records. Set `co
 **Compact tape** audits committed rows, repairs recoverable cells and packs the eligible suffix. Within that suffix, it can deduplicate exact files across pages and append segments. A reference points directly to an immutable frame or page payload. The alias keeps its own path, ID, sequence and content type. A later deletion of the original path leaves the shared payload readable for surviving aliases. The optional similar-file mode stores an exact prefix or suffix from one canonical record with the changed bytes inline. On the shifted-binary fixture it cut a 1.84 MB tape to 136 KB. On the real sample it found zero useful deltas. Ordinary append stays on the local compression path.
 
 The default workspace is 64 MiB, with an 8 MiB source suffix limit. The Web UI shows the eligible region and the journal growth bound. After verifying the candidate, TapeStore writes a Reed–Solomon-protected redo region and seal inside the tape. Once the seal is durable it writes and verifies the destination, then truncates the journal and obsolete suffix. A writable open resumes a sealed transaction after interruption. Keep a single writer and reopen independent readers after compaction.
+
+The live view receives events from a maintenance worker while the same production engine writes and verifies the tape. Repair events include the actual parity stripe inputs, an intact data sample, and the reconstructed 32-byte cells. Reed–Solomon uses those inputs to compute the restored bytes. The compaction view shows measured journal allocation, decoded relocation samples, destination offsets, verification, and the durable final size. The trace keeps its most recent 1,024 events and includes byte-level details for the first 64 repaired groups. Replay controls only the view.
 
 Queued settings are tape records. The Web UI controls codec, level, page record limit, structural encodings, deduplication and parity. The Balanced preset uses Brotli quality 6. Previously saved maintenance settings remain authoritative until a new setting is queued. A partial suffix pass keeps whole-tape settings pending. A pass that would expand the selected region or exceed the workspace reports deferral. `node --test tape-maintenance.test.js` exercises actual process exits, journal corruption, tail reclamation, settings and legacy migration.
 

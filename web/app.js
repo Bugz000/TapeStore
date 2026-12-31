@@ -70,6 +70,7 @@ function run(action) {
 
 const on = (id, action, event = 'click') => $(id).addEventListener(event, run(action))
 const fileSize = bytes => bytes < 1024 ? bytes.toLocaleString() + ' B' : (bytes / 1024 ** (bytes < 1024 ** 2 ? 1 : 2)).toLocaleString(undefined, { maximumFractionDigits: 1 }) + (bytes < 1024 ** 2 ? ' KiB' : ' MiB')
+const maintenanceView = makeMaintenanceView(element, fileSize)
 const archiveDirectory = () => $('directory').value.replace(/\\/g, '/').replace(/\/+$/, '')
 
 async function refresh() {
@@ -345,7 +346,7 @@ async function findByteOwners(offset = 0) {
 			revision: tapeMap.results.revision, offset }, signal: controlRequest.signal })
 		if (controlRequest.signal.aborted || byte !== inspectedByte.node) return
 		const names = { parity: 'Parity', data: 'Stored byte', index: 'Segment index', padding: 'Unused capacity', metadata: 'Row metadata' }
-		$('map-cell-title').textContent = names[result.kind] + ' · group ' + result.group + ' · stripe ' + (result.stripe + 1)
+		$('map-cell-title').textContent = names[result.kind] + ' · group ' + result.group + ' · stripe ' + (result.stripe + 1) + ' · column ' + result.column
 		const count = result.total.toLocaleString()
 		const text = {
 			parity: count + ' file or record entries depend on this group. Every parity cell in the group protects the same data.' +
@@ -775,7 +776,7 @@ async function maintain(route, wait, summarize, input) {
 	$('operation-summary').textContent = wait
 	$('maintenance-result').textContent = ''
 	try {
-		const result = await post(route, input)
+		const result = await maintenanceView.start(route, input, summarize)
 		$('operation-summary').textContent = summarize(result)
 		$('maintenance-result').textContent = JSON.stringify(result, null, 2)
 		await refresh()

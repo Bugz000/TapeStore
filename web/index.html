@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>TapeStore Workspace</title>
   <link rel="stylesheet" href="/style.css">
+  <script src="/maintenance.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -151,6 +152,26 @@
       <section id="maintenance" class="view" aria-labelledby="maintenance-title" hidden>
         <div class="view-head"><h1 id="maintenance-title">Maintenance</h1><div class="inline wrap"><button id="verify" type="button">Verify tape</button><button id="repair" type="button">Repair cells</button><button id="compact" class="primary" type="button">Compact tape</button></div></div>
         <div id="metrics" class="metrics"></div>
+        <article class="panel maintenance-live" aria-labelledby="maintenance-live-title">
+          <div class="inline between"><h2 id="maintenance-live-title">Live maintenance</h2><span id="trace-clock" class="trace-clock"></span></div>
+          <p id="trace-status" role="status">Run a repair or compaction to see the tape change.</p>
+          <progress id="trace-progress" aria-label="Current maintenance phase" hidden></progress>
+          <div id="trace-layout" hidden>
+            <div id="trace-strip" class="trace-strip" aria-label="Tape and journal layout"></div>
+            <ul id="trace-regions" class="trace-regions"></ul>
+          </div>
+          <div id="trace-transfer" class="trace-transfer" hidden>
+            <div class="trace-bank"><h3 id="trace-source-title">Input bytes</h3><div id="trace-sources"></div></div>
+            <div id="trace-flow" class="trace-flow" aria-hidden="true"></div>
+            <div class="trace-bank"><h3 id="trace-target-title">Destination</h3><div id="trace-targets"></div></div>
+          </div>
+          <div id="trace-controls" class="inline wrap trace-controls" hidden>
+            <button id="trace-prev" type="button">Previous event</button><button id="trace-next" type="button">Next event</button>
+            <button id="trace-replay" type="button">Replay</button><button id="trace-follow" type="button">Follow live</button>
+            <label>Byte view<select id="trace-format"><option value="braille">Braille</option><option value="hex">Hex</option></select></label>
+            <label>Timeline<input type="range" id="trace-seek" min="0" max="0" value="0"></label>
+          </div>
+        </article>
         <article class="panel">
           <h2>Archive settings</h2>
           <p id="maintenance-status" class="empty" aria-live="polite"></p>

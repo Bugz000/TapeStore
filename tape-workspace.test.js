@@ -228,6 +228,50 @@ test('archived SQLite supports verified row updates and rejects stale revisions'
 	assert.equal((await call(route)).result.results.length, 2)
 })
 
+test('live repair and compaction report the real parity bytes, replacement offsets and durable commit', async context => {
+	const { call, file, db } = await workspace(context)
+	for (let i = 0; i < 3; i++) db.storeFiles([{ path: 'file-' + i + '.txt', data: Buffer.from('maintained data '.repeat(24)) }])
+	const original = fs.readFileSync(file)
+	const damaged = Buffer.from(original)
+	const dataRow = db.store.segments[1]._rowOffset(0)
+	damaged[dataRow] ^= 1
+	fs.writeFileSync(file, damaged)
+	const live = (operation, options = {}) => call('/api/maintenance/live', { method: 'POST', json: { operation, ...options } })
+	const decode = text => text.trim().split('\n').map(line => JSON.parse(line))
+	const repair = decode((await live('repair')).result)
+	assert.equal(repair[0].phase, 'opening')
+	const reconstruction = repair.find(event => event.phase === 'repair-group')
+	assert.ok(reconstruction, JSON.stringify(repair.at(-1)))
+	assert.equal(reconstruction.sources.length, 1)
+	const [source] = reconstruction.sources
+	const [target] = reconstruction.targets
+	assert.equal(source.hex, original.subarray(source.row_offset + source.column, source.row_offset + source.column + 32).toString('hex'))
+	assert.equal(target.row_offset, dataRow)
+	assert.equal(target.hex, original.subarray(dataRow, dataRow + 32).toString('hex'))
+	assert.equal(repair.find(event => event.phase === 'repair-durable').repaired_cells, 1)
+	assert.equal(repair.at(-1).result.verified, true)
+	assert.ok(fs.readFileSync(file).equals(original))
+
+	const compact = decode((await live('compact', { workspaceBytes: 8 * 1024 ** 2 })).result)
+	const reserve = compact.find(event => event.phase === 'reserve')
+	assert.ok(reserve, JSON.stringify(compact.at(-1)))
+	assert.equal(reserve.temporary_bytes, reserve.redo_bytes + reserve.seal_bytes)
+	const phases = compact.map(event => event.phase)
+	for (const [before, after] of [['reserve', 'verified'], ['seal-durable', 'relocate'], ['relocate', 'destination-verified'], ['destination-verified', 'commit-durable']]) {
+		assert.ok(phases.includes(before) && phases.indexOf(after) > phases.indexOf(before), phases.join(', '))
+	}
+	const relocated = compact.find(event => event.phase === 'relocate')
+	const final = fs.readFileSync(file)
+	assert.equal(relocated.destination, reserve.destination)
+	assert.equal(relocated.hex, final.subarray(relocated.destination, relocated.destination + 32).toString('hex'))
+	assert.equal(compact.find(event => event.phase === 'commit-durable').tape_bytes, final.length)
+	assert.equal(compact.at(-1).result.reclaimed_bytes, original.length - final.length)
+	assert.equal((await call('/api/info')).result.tape_bytes, final.length)
+	await call('/api/put?collection=notes&id=pending', { method: 'POST', json: { document: { value: true } } })
+	await call('/api/maintenance/live', { method: 'POST', json: { operation: 'compact' }, status: 409 })
+	assert.equal(decode((await live('verify')).result).at(-1).result.repairable, true)
+})
+
 test('read-only mode blocks mutations and the docs serve the isolated anatomy lab', async context => {
 	const { call } = await workspace(context, { readOnly: true })
 	await call('/api/document?collection=notes&id=a', { method: 'DELETE', status: 403 })
@@ -241,4 +285,5 @@ test('read-only mode blocks mutations and the docs serve the isolated anatomy la
 	assert.match(lab.result, /128 bytes/)
 	assert.match(lab.headers.get('Content-Security-Policy'), /^sandbox allow-scripts allow-downloads;/)
 	assert.doesNotMatch((await call('/app.js')).result, /window\.confirm\(/)
+	assert.match((await call('/maintenance.js')).result, /Pause replay/)
 })
