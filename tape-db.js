@@ -515,6 +515,10 @@ class TapeDB {
 		return result
 	}
 
+	availableFileDraftBytes(path) {
+		return MAX_PENDING - this.pendingBytes + (this.pending.get(archivePath(path))?.bytes ?? 0)
+	}
+
 	putFile(path, data) {
 		path = archivePath(path)
 		if (!Buffer.isBuffer(data)) throw invalid('file data must be a Buffer')
@@ -534,7 +538,7 @@ class TapeDB {
 		return { path, ...this._deleteCommitted(path) }
 	}
 	storeFiles(files) {
-		if (!Array.isArray(files) || !files.length || files.length > 1000) throw invalid('upload must contain 1–1,000 files')
+		if (!Array.isArray(files) || !files.length) throw invalid('upload must contain files')
 		const changes = new Map()
 		let bytes = 0
 		for (const { path, data } of files) {
@@ -542,7 +546,6 @@ class TapeDB {
 			if (changes.has(key)) throw invalid('duplicate upload path ' + key)
 			if (!Buffer.isBuffer(data)) throw invalid('file data must be a Buffer')
 			bytes += data.length
-			if (bytes > MAX_PENDING) throw new TapeDBError('upload exceeds 64 MiB', 413)
 			changes.set(key, { value: data, contentType: 'application/octet-stream' })
 		}
 		return { files: changes.size, bytes, commit: this._commitChanges(changes) }

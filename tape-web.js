@@ -25,7 +25,7 @@ const assets = {
 	'/style.css': ['style.css', 'text/css; charset=utf-8']
 }
 
-async function body(request, limit) {
+async function body(request, limit = Infinity) {
 	const size = Number(request.headers['content-length'])
 	if (size > limit) throw new TapeDBError('request body is too large', 413)
 	const chunks = []
@@ -96,7 +96,7 @@ function filePreview(file) {
 async function upload(request) {
 	const contentType = request.headers['content-type'] || ''
 	if (!/^multipart\/form-data(?:\s*;|$)/i.test(contentType)) throw new TapeDBError('expected a multipart file upload', 415)
-	const bytes = await body(request, IMPORT_LIMIT)
+	const bytes = await body(request)
 	let form
 	let paths
 	try {
@@ -104,10 +104,9 @@ async function upload(request) {
 		paths = JSON.parse(form.get('paths'))
 	} catch { throw new TapeDBError('invalid multipart upload', 400) }
 	const files = form.getAll('files')
-	if (!Array.isArray(paths) || paths.length !== files.length || !files.length || files.length > 128) throw new TapeDBError('upload requires 1–128 files and matching paths', 400)
+	if (!Array.isArray(paths) || paths.length !== files.length || !files.length) throw new TapeDBError('upload requires files and matching paths', 400)
 	return Promise.all(files.map(async (file, i) => {
 		if (!(file instanceof File)) throw new TapeDBError('upload part is not a file', 400)
-		if (file.size > EDIT_LIMIT) throw new TapeDBError('a file exceeds the 12 MiB upload limit', 413)
 		return { path: paths[i], data: Buffer.from(await file.arrayBuffer()) }
 	}))
 }
@@ -178,8 +177,8 @@ async function route(db, request, response, url) {
 			response.end(file.data)
 			return
 		}
-		case 'POST /api/file': return send(response, db.putFile(get('path'), await body(request, EDIT_LIMIT)), 201)
-		case 'PUT /api/file': return send(response, db.storeFiles([{ path: get('path'), data: await body(request, EDIT_LIMIT) }]))
+		case 'POST /api/file': return send(response, db.putFile(get('path'), await body(request, db.availableFileDraftBytes(get('path')))), 201)
+		case 'PUT /api/file': return send(response, db.storeFiles([{ path: get('path'), data: await body(request) }]))
 		case 'POST /api/upload': return send(response, db.storeFiles(await upload(request)), 201)
 		case 'POST /api/move-file': return send(response, db.moveFile(get('path'), (await jsonBody(request)).destination))
 		case 'DELETE /api/file': return send(response, db.removeFile(get('path')))
@@ -255,7 +254,7 @@ function makeServer(db, { library = db ? path.dirname(db.store.filePath) : proce
 	let serverClosed = false
 	const status = () => tape ? { ...tape.info(), attached: true, canCreate: !readOnly, mountId, name: path.basename(tape.store.filePath),
 		libraryPath: path.relative(root, tape.store.filePath).split(path.sep).join('/') } : { attached: false, readOnly: true, staged: 0 }
-	const server = http.createServer({ requestTimeout: 30000 }, async (request, response) => {
+	const server = http.createServer({ requestTimeout: 0, headersTimeout: 30000 }, async (request, response) => {
 		response.setHeader('X-Content-Type-Options', 'nosniff')
 		response.setHeader('Cache-Control', 'no-store')
 		response.setHeader('Content-Security-Policy', "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
@@ -309,7 +308,7 @@ function makeServer(db, { library = db ? path.dirname(db.store.filePath) : proce
 						mountId = tape ? randomUUID() : null
 						return send(response, status(), create ? 201 : 200)
 					}
-					if (key === 'POST /api/upload' && request.headers['x-tapestore-mount'] !== undefined &&
+					if ((key === 'POST /api/upload' || key === 'PUT /api/file') && request.headers['x-tapestore-mount'] !== undefined &&
 						(!tape || request.headers['x-tapestore-mount'] !== mountId)) {
 						request.resume()
 						throw new TapeDBError('the tape changed since this upload was queued', 409)

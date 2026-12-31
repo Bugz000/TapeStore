@@ -96,7 +96,7 @@ test('browser uploads queue during a transfer, show committed progress, and cont
 	const firstBatch = Promise.withResolvers()
 	const finished = Promise.withResolvers()
 	const queue = makeUploadQueue({
-		async send(form, mountId) {
+		async send({ form }, mountId) {
 			const paths = JSON.parse(form.get('paths'))
 			assert.equal(form.getAll('files').length, paths.length)
 			requests.push({ paths, mountId })
@@ -127,6 +127,59 @@ test('browser uploads queue during a transfer, show committed progress, and cont
 	assert.deepEqual(snapshots.at(-1), [['failed', 128], ['complete', 1]])
 })
 
+test('large files upload individually with byte progress before the file is committed', async context => {
+	const { call, origin } = await workspace(context)
+	const source = fs.readFileSync(path.join(__dirname, 'web', 'uploads.js'), 'utf8')
+	const makeUploadQueue = vm.runInNewContext(source + '\nmakeUploadQueue', { FormData })
+	const { mountId } = (await call('/api/info')).result
+	const bytes = Buffer.alloc(64 * 1024 ** 2 + 1, 175)
+	bytes[bytes.length - 1] = 4
+	const file = new File([bytes], 'large.dll')
+	const finished = Promise.withResolvers()
+	let sent
+	let transfer
+	let result
+	const queue = makeUploadQueue({
+		async send(batch, id, progress) {
+			sent = batch
+			progress({ loaded: 1024, total: batch.file.size })
+			const params = new URLSearchParams({ path: batch.path })
+			const response = await call('/api/file?' + params, {
+				method: 'PUT', body: batch.file, headers: { 'X-TapeStore-Mount': id }
+			})
+			progress(null)
+			return response.result
+		},
+		update([job]) {
+			if (job.transfer?.loaded) transfer = [job.transfer.loaded, job.transfer.total, job.uploaded]
+			result = [job.status, job.uploaded, job.error]
+		},
+		drained: finished.resolve
+	})
+	queue.add([file], 'runtime', mountId)
+	await finished.promise
+	assert.deepEqual(transfer, [1024, bytes.length, 0])
+	assert.equal(sent.file, file)
+	assert.equal(sent.path, 'runtime/large.dll')
+	assert.deepEqual(result, ['complete', 1, undefined])
+	const downloaded = await fetch(origin + '/api/file?path=runtime/large.dll')
+	assert.equal(downloaded.status, 200)
+	assert.ok(Buffer.from(await downloaded.arrayBuffer()).equals(bytes))
+})
+
+test('multipart uploads accept payloads above 32 MiB and more than 128 files', async context => {
+	const { call } = await workspace(context)
+	const form = new FormData()
+	const paths = Array.from({ length: 129 }, (_, i) => `${i}.bin`)
+	form.append('paths', JSON.stringify(paths))
+	const large = new Blob([Buffer.alloc(32 * 1024 ** 2 + 1, 255)])
+	for (const [i, path] of paths.entries()) form.append('files', i === 0 ? large : new Blob(), path)
+	const { result } = await call('/api/upload', { method: 'POST', body: form, status: 201 })
+	assert.equal(result.files, paths.length)
+	assert.equal(result.bytes, large.size)
+	assert.equal((await call('/api/file-preview?path=0.bin')).result.bytes, large.size)
+})
+
 test('queued uploads cannot write to a different mounted tape', async context => {
 	const { call } = await workspace(context)
 	assert.match((await call('/')).result, /<script src="\/uploads\.js" defer>/)
@@ -140,6 +193,7 @@ test('queued uploads cannot write to a different mounted tape', async context =>
 	form.append('files', new File(['test upload'], 'queued.txt'))
 	const send = (id, status) => call('/api/upload', { method: 'POST', body: form, headers: { 'X-TapeStore-Mount': id }, status })
 	assert.match((await send(mountId, 409)).result.error, /tape changed/)
+	await call('/api/file?path=queued.txt', { method: 'PUT', body: 'stale raw upload', headers: { 'X-TapeStore-Mount': mountId }, status: 409 })
 	await call('/api/file?path=queued.txt', { status: 404 })
 	assert.equal((await send(next.mountId, 201)).result.files, 1)
 	assert.equal((await call('/api/info')).result.mountId, next.mountId)

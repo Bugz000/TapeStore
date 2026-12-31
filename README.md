@@ -157,7 +157,7 @@ Press Ctrl+C in the TUI to exit and discard unflushed changes.
 
 In the browser, **Save record**, **Merge fields**, **Delete record**, and file uploads commit their changes directly. Unrelated staged records stay staged. For a native table, use the JSON filter, ID prefix, sort, aggregation, and session equality index controls. Use directory packing for empty directories and complete directory extraction.
 
-In **Files**, select another folder or batch of files while an upload is running. Selections queue in order and keep the tape and directory you chose for each one. Folder uploads preserve relative paths. The progress bar counts files committed to tape, and the queue continues if a job fails.
+In **Files**, select another folder or batch of files while an upload is running. Selections queue in order and keep the tape and directory you chose for each one. Folder uploads preserve relative paths. The Uploads panel tracks bytes sent and files committed to tape. The queue continues if a job fails. Large files transfer individually, with capacity governed by available memory and disk space and the tape format’s 32-bit record lengths.
 
 The Windows GUI provides lookup, filtering, direct editing and deletion, and staged writes. Its archive tab packs and extracts directories, uploads and downloads files, deletes files, previews Braille or hex, verifies, repairs, and compacts. It runs its own local backend and can open the full Web workspace on that same backend. The native script requires Windows PowerShell with WinForms.
 
@@ -182,10 +182,10 @@ The server listens on loopback for one local user. Write requests under `/api/` 
 | `GET /api/maintenance` | Applied settings, desired settings and a suffix plan. Optional query parameter `workspace` is in bytes. |
 | `POST /api/maintenance-settings`, `/api/compact` | Queue a settings object or cancel with JSON `null`. Compact takes optional `{ "workspaceBytes": 67108864 }`. |
 | `GET /api/export`, `POST /api/import` | Query `collection`. Export streams NDJSON. Import takes a raw NDJSON body of up to 32 MiB. |
-| `GET /api/files`, `GET /api/file`, `POST /api/file`, `POST /api/remove-file` | Browse with `directory` and optional `after`. For file operations use `path`. Upload takes a raw body up to 12 MiB and stages it. |
+| `GET /api/files`, `GET /api/file`, `POST /api/file`, `POST /api/remove-file` | Browse with `directory` and optional `after`. For file operations use `path`. `POST /api/file` stages raw bytes within the shared 64 MiB draft budget. |
 | `GET /api/search-files`, `/api/file-preview`, `/api/file-inline` | Search files or inspect a file at `path`. Inline playback is available for recognized passive media formats. |
 | `POST /api/upload`, `/api/move-file`; `DELETE /api/file` | Commit uploads, moves, or deletions. Upload uses multipart parts `paths` (JSON array) and matching `files`. Set the optional `X-TapeStore-Mount` header to the `mountId` from `/api/info` to require the same tape mount. |
-| `PUT /api/file` | Commit a raw-byte upload at `path` immediately. |
+| `PUT /api/file` | Commit a raw-byte upload at `path` immediately. Also supports `X-TapeStore-Mount`. |
 | `GET`, `POST`, `DELETE /api/sqlite` | List SQLite tables and page or edit rows. The browser docs give the key, revision, and value formats. |
 | `GET /api/preview` | First 1–200 rows, using `format=braille` or `format=hex`. |
 | `GET /api/tape-map` | Row bytes and annotated column spans. Use `from` for a zero-based position in whole-tape physical order. Optional `path` selects a file, with `directory=true` for a folder. Use `lens=decoded` for exact file bytes. |

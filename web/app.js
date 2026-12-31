@@ -38,11 +38,10 @@ function url(route, params = {}) {
 	return '/api/' + route + (query.size ? '?' + query : '')
 }
 
-async function request(route, { params, method = 'GET', data, file, form, signal, mountId } = {}) {
+async function request(route, { params, method = 'GET', data, file, signal } = {}) {
 	const headers = { 'X-TapeStore-Request': 'local' }
 	if (data !== undefined) headers['Content-Type'] = 'application/json'
-	if (mountId) headers['X-TapeStore-Mount'] = mountId
-	const response = await fetch(url(route, params), { method, headers, signal, body: data !== undefined ? JSON.stringify(data) : form ?? file })
+	const response = await fetch(url(route, params), { method, headers, signal, body: data !== undefined ? JSON.stringify(data) : file })
 	const result = await response.json()
 	if (!response.ok) throw new Error(result.error || response.statusText)
 	return result
@@ -79,7 +78,7 @@ const maintenanceView = makeMaintenanceView(element, fileSize, jumpToTrace)
 const archiveDirectory = () => $('directory').value.replace(/\\/g, '/').replace(/\/+$/, '')
 let uploadsNeedRefresh = false
 const uploadQueue = makeUploadQueue({
-	send: (form, mountId) => request('upload', { method: 'POST', form, mountId }),
+	send: sendUpload,
 	update: renderUploads,
 	drained() {
 		uploadsNeedRefresh = true
@@ -723,6 +722,25 @@ async function inspectFile(path) {
 	}
 }
 
+function sendUpload({ form, file, path }, mountId, progress) {
+	return new Promise((resolve, reject) => {
+		const transfer = new XMLHttpRequest()
+		transfer.open(file ? 'PUT' : 'POST', file ? url('file', { path }) : url('upload'))
+		transfer.responseType = 'json'
+		transfer.setRequestHeader('X-TapeStore-Request', 'local')
+		if (mountId) transfer.setRequestHeader('X-TapeStore-Mount', mountId)
+		transfer.upload.addEventListener('progress', ({ loaded, total }) => progress({ loaded, total }))
+		transfer.upload.addEventListener('load', () => progress(null))
+		transfer.addEventListener('load', () => {
+			if (transfer.status >= 200 && transfer.status < 300 && transfer.response) resolve(transfer.response)
+			else reject(new Error(transfer.response?.error || `Upload failed (${transfer.status}).`))
+		})
+		transfer.addEventListener('error', () => reject(new Error('The upload connection was lost.')))
+		transfer.addEventListener('abort', () => reject(new Error('The upload was interrupted.')))
+		transfer.send(file ?? form)
+	})
+}
+
 function renderUploads(jobs) {
 	$('uploads').hidden = !jobs.length
 	const pending = jobs.filter(job => job.status === 'queued' || job.status === 'uploading')
@@ -742,6 +760,17 @@ function renderUploads(jobs) {
 			bar.value = job.uploaded
 			bar.setAttribute('aria-label', `Files uploaded for ${job.name}`)
 			row.append(bar)
+		}
+		if (job.status === 'uploading') {
+			const transfer = job.transfer
+			const phase = transfer ? (transfer.total ? `Sending batch · ${fileSize(transfer.loaded)} / ${fileSize(transfer.total)}` : 'Sending batch…') : 'Writing to tape…'
+			const activity = element('progress', undefined, 'upload-transfer')
+			activity.setAttribute('aria-label', phase)
+			if (transfer?.total) {
+				activity.max = transfer.total
+				activity.value = transfer.loaded
+			}
+			row.append(element('small', phase), activity)
 		}
 		return row
 	}))

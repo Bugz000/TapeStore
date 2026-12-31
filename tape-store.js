@@ -504,6 +504,7 @@ function packHexPath(value, payload) {
 
 function encodeRecord(record, sequence, compressionLevel, compressionMethod, dedupeState = null) {
 	const data = Buffer.isBuffer(record.value) ? record.value : Buffer.from(typeof record.value === 'string' ? record.value : JSON.stringify(record.value))
+	if (data.length > 0xffffffff) throw new Error('file exceeds the tape format’s 32-bit record length')
 	const id = Buffer.from(String(record.id == null ? record.path : record.id), 'utf8')
 	const virtualPath = Buffer.from(safeVirtualPath(record.path), 'utf8')
 	const contentType = Buffer.from(String(record.contentType || (Buffer.isBuffer(record.value) ? 'application/octet-stream' : typeof record.value === 'string' ? 'text/plain; charset=utf-8' : 'application/json')), 'utf8')
@@ -1317,6 +1318,7 @@ class TapeStore {
 		const maxPageRecords = directoryPages ? MAX_DIRECTORY_PAGE_RECORDS : MAX_PAGE_RECORDS
 		const pageRecordLimit = Math.max(2, Math.min(maxPageRecords, Math.floor(Number(options.pageRecords) || MAX_PAGE_RECORDS)))
 		return { absolute, sourceSpool, sourceFd, options, compressionMethod, compressionLevel, entries: [], frameOffset: 0, sequence: 0, rawBytes: 0, recordCount: 0, previousPath: null,
+			maxRecordBytes: options.maxRecordBytes || Infinity,
 			dedupe, frameMetadataBytes: 0, standaloneMetadataBytes: 0, dictionaryBytes: 0, staging: pagePacking ? null : [],
 			pagePacking, directoryPages, pageRecordLimit, page: [], pageBytes: 0, pagesWritten: 0, pageRawBytes: 0, pagePackedBytes: 0,
 			directoryPagesWritten: 0, jsonColumnPages: 0, pagePathReferences: 0,
@@ -1364,7 +1366,7 @@ class TapeStore {
 		if (context.directoryPages && TapeStore._flushDirectoryPage(context, items)) return
 		let sequence = context.sequence
 		const records = items.map(item => encodeRecord(item, item.sequence ?? sequence++, 0, 'none', { maxEntries: 0, compactPaths: context.options.compactPaths }))
-		if (records.some(record => record.frame.length > (context.options.maxRecordBytes || 256 * 1024 * 1024))) return fallback()
+		if (records.some(record => record.frame.length > context.maxRecordBytes)) return fallback()
 		const hashes = new Set(records.map(record => record.frame.subarray(28, FRAME_HEADER_BYTES).toString('hex')))
 		if (context.dedupe.maxEntries && hashes.size < items.length * 0.75) return fallback()
 		const compact = context.options.compactPageRecords !== false
@@ -1426,7 +1428,7 @@ class TapeStore {
 		}))
 		if (records.some(record => !Number.isSafeInteger(record.sequence) || record.sequence < 0 ||
 			[record.path, record.id, record.contentType].some(value => Buffer.byteLength(value) > 65535) ||
-			record.data.length + FRAME_HEADER_BYTES + Buffer.byteLength(record.path + record.id + record.contentType) > (context.options.maxRecordBytes || 256 * 1024 * 1024))) return false
+			record.data.length + FRAME_HEADER_BYTES + Buffer.byteLength(record.path + record.id + record.contentType) > context.maxRecordBytes)) return false
 		if (context.dedupe.maxEntries) {
 			const seen = new Map()
 			let unique = 0
@@ -1535,7 +1537,7 @@ class TapeStore {
 		const sequence = item.sequence == null ? context.sequence++ : item.sequence
 		const encoded = TapeStore._encodeAlias(context, item, sequence) || encodeRecord({ ...item, value }, sequence,
 			context.compressionLevel, context.compressionMethod, context.dedupe)
-		if (encoded.frame.length > (context.options.maxRecordBytes || 256 * 1024 * 1024)) throw new Error('record exceeds maxRecordBytes')
+		if (encoded.frame.length > context.maxRecordBytes) throw new Error('record exceeds maxRecordBytes')
 		checkSpool(context, encoded.frame.length)
 		writeAll(context.sourceFd, encoded.frame, null)
 		context.entries.push({ kind, id: encoded.id, path: encoded.path + (kind === 'directory' ? '/' : ''), sequence: encoded.sequence, frameOffset: context.frameOffset, frameLength: encoded.frame.length })
