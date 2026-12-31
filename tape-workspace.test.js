@@ -88,6 +88,64 @@ test('archive uploads commit together, show safe previews and support rename and
 	await call('/api/file?path=finished/example.html', { status: 404 })
 })
 
+test('browser uploads queue during a transfer, show committed progress, and continue after a failed batch', async () => {
+	const source = fs.readFileSync(path.join(__dirname, 'web', 'uploads.js'), 'utf8')
+	const makeUploadQueue = vm.runInNewContext(source + '\nmakeUploadQueue', { FormData })
+	const requests = []
+	const snapshots = []
+	const firstBatch = Promise.withResolvers()
+	const finished = Promise.withResolvers()
+	const queue = makeUploadQueue({
+		async send(form, mountId) {
+			const paths = JSON.parse(form.get('paths'))
+			assert.equal(form.getAll('files').length, paths.length)
+			requests.push({ paths, mountId })
+			if (requests.length === 1) await firstBatch.promise
+			if (requests.length === 2) throw new Error('batch rejected')
+			return { files: paths.length }
+		},
+		update: jobs => snapshots.push(Array.from(jobs, ({ status, uploaded }) => [status, uploaded])),
+		drained: finished.resolve
+	})
+	const folder = Array.from({ length: 130 }, (_, i) => {
+		const file = new File([''], `${i}.txt`)
+		Object.defineProperty(file, 'webkitRelativePath', { value: `folder/${i}.txt` })
+		return file
+	})
+	queue.add(folder, 'first', 'mounted')
+	queue.add([new File([''], 'next.txt')], 'second', 'mounted')
+	assert.equal(queue.running, true)
+	assert.deepEqual(snapshots.at(-1), [['uploading', 0], ['queued', 0]])
+	assert.equal(requests.length, 1)
+	firstBatch.resolve()
+	await finished.promise
+	assert.equal(queue.running, false)
+	assert.deepEqual(requests.map(({ paths }) => paths.length), [128, 2, 1])
+	assert.deepEqual(requests.map(({ paths }) => paths[0]), ['first/folder/0.txt', 'first/folder/128.txt', 'second/next.txt'])
+	assert.ok(requests.every(({ mountId }) => mountId === 'mounted'))
+	assert.ok(snapshots.some(jobs => jobs[0][0] === 'uploading' && jobs[0][1] === 128))
+	assert.deepEqual(snapshots.at(-1), [['failed', 128], ['complete', 1]])
+})
+
+test('queued uploads cannot write to a different mounted tape', async context => {
+	const { call } = await workspace(context)
+	assert.match((await call('/')).result, /<script src="\/uploads\.js" defer>/)
+	assert.match((await call('/uploads.js')).result, /function makeUploadQueue/)
+	const { mountId } = (await call('/api/info')).result
+	assert.ok(mountId)
+	const next = (await call('/api/tape/create', { method: 'POST', json: { path: 'other.tape' }, status: 201 })).result
+	assert.notEqual(next.mountId, mountId)
+	const form = new FormData()
+	form.append('paths', '["queued.txt"]')
+	form.append('files', new File(['test upload'], 'queued.txt'))
+	const send = (id, status) => call('/api/upload', { method: 'POST', body: form, headers: { 'X-TapeStore-Mount': id }, status })
+	assert.match((await send(mountId, 409)).result.error, /tape changed/)
+	await call('/api/file?path=queued.txt', { status: 404 })
+	assert.equal((await send(next.mountId, 201)).result.files, 1)
+	assert.equal((await call('/api/info')).result.mountId, next.mountId)
+	assert.equal((await call('/api/file?path=queued.txt')).result, 'test upload')
+})
+
 test('the tape map returns exact bytes and every parity stripe for a file and its folder', async context => {
 	const { call, file, db } = await workspace(context)
 	db.storeFiles([{ path: 'folder/one.txt', data: Buffer.from('first record') }])

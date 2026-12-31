@@ -4,6 +4,7 @@ const http = require('node:http')
 const fs = require('node:fs')
 const path = require('node:path')
 const { isUtf8 } = require('node:buffer')
+const { randomUUID } = require('node:crypto')
 const { Readable } = require('node:stream')
 const { pipeline } = require('node:stream/promises')
 const { TapeDB, TapeDBError } = require('./tape-db')
@@ -20,6 +21,7 @@ const assets = {
 	'/docs/anatomy': ['anatomy.html', 'text/html; charset=utf-8'],
 	'/app.js': ['app.js', 'text/javascript; charset=utf-8'],
 	'/maintenance.js': ['maintenance.js', 'text/javascript; charset=utf-8'],
+	'/uploads.js': ['uploads.js', 'text/javascript; charset=utf-8'],
 	'/style.css': ['style.css', 'text/css; charset=utf-8']
 }
 
@@ -245,12 +247,13 @@ function libraryPath(root, relative, creating = false) {
 function makeServer(db, { library = db ? path.dirname(db.store.filePath) : process.cwd(), readOnly = db?.store.readOnly ?? false } = {}) {
 	const root = fs.realpathSync(library)
 	let tape = db
+	let mountId = tape ? randomUUID() : null
 	let writes = Promise.resolve()
 	let activeRequests = 0
 	let maintenanceRunning = false
 	let maintenanceStatus
 	let serverClosed = false
-	const status = () => tape ? { ...tape.info(), attached: true, canCreate: !readOnly, name: path.basename(tape.store.filePath),
+	const status = () => tape ? { ...tape.info(), attached: true, canCreate: !readOnly, mountId, name: path.basename(tape.store.filePath),
 		libraryPath: path.relative(root, tape.store.filePath).split(path.sep).join('/') } : { attached: false, readOnly: true, staged: 0 }
 	const server = http.createServer({ requestTimeout: 30000 }, async (request, response) => {
 		response.setHeader('X-Content-Type-Options', 'nosniff')
@@ -303,7 +306,13 @@ function makeServer(db, { library = db ? path.dirname(db.store.filePath) : proce
 						}
 						tape?.close()
 						tape = next
+						mountId = tape ? randomUUID() : null
 						return send(response, status(), create ? 201 : 200)
+					}
+					if (key === 'POST /api/upload' && request.headers['x-tapestore-mount'] !== undefined &&
+						(!tape || request.headers['x-tapestore-mount'] !== mountId)) {
+						request.resume()
+						throw new TapeDBError('the tape changed since this upload was queued', 409)
 					}
 					if (!tape) throw new TapeDBError('open a tape first', 409)
 					if (key === 'POST /api/maintenance/live') {
@@ -334,6 +343,7 @@ function makeServer(db, { library = db ? path.dirname(db.store.filePath) : proce
 								const next = TapeDB.open(output)
 								tape.close()
 								tape = next
+								mountId = randomUUID()
 								result.opened = path.relative(root, output).split(path.sep).join('/')
 							} else if (released && !serverClosed) {
 								store._reload()

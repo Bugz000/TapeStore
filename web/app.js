@@ -38,9 +38,10 @@ function url(route, params = {}) {
 	return '/api/' + route + (query.size ? '?' + query : '')
 }
 
-async function request(route, { params, method = 'GET', data, file, form, signal } = {}) {
+async function request(route, { params, method = 'GET', data, file, form, signal, mountId } = {}) {
 	const headers = { 'X-TapeStore-Request': 'local' }
 	if (data !== undefined) headers['Content-Type'] = 'application/json'
+	if (mountId) headers['X-TapeStore-Mount'] = mountId
 	const response = await fetch(url(route, params), { method, headers, signal, body: data !== undefined ? JSON.stringify(data) : form ?? file })
 	const result = await response.json()
 	if (!response.ok) throw new Error(result.error || response.statusText)
@@ -65,7 +66,10 @@ function run(action) {
 		catch (error) {
 			notify(error.message, true)
 			try { await refresh() } catch { /* Keep the original error visible. */ }
-		} finally { state.busy = false }
+		} finally {
+			state.busy = false
+			void refreshAfterUploads()
+		}
 	}
 }
 
@@ -73,12 +77,22 @@ const on = (id, action, event = 'click') => $(id).addEventListener(event, run(ac
 const fileSize = bytes => bytes < 1024 ? bytes.toLocaleString() + ' B' : (bytes / 1024 ** (bytes < 1024 ** 2 ? 1 : 2)).toLocaleString(undefined, { maximumFractionDigits: 1 }) + (bytes < 1024 ** 2 ? ' KiB' : ' MiB')
 const maintenanceView = makeMaintenanceView(element, fileSize, jumpToTrace)
 const archiveDirectory = () => $('directory').value.replace(/\\/g, '/').replace(/\/+$/, '')
+let uploadsNeedRefresh = false
+const uploadQueue = makeUploadQueue({
+	send: (form, mountId) => request('upload', { method: 'POST', form, mountId }),
+	update: renderUploads,
+	drained() {
+		uploadsNeedRefresh = true
+		void refreshAfterUploads()
+	}
+})
 
 async function refresh() {
 	const info = await request('info')
 	const switched = state.libraryPath !== info.libraryPath
 	state.libraryPath = info.libraryPath
 	state.mounted = info.attached
+	state.mountId = info.mountId
 	state.readOnly = info.readOnly
 	$('tape-name').textContent = info.name || 'No tape open'
 	$('staged').textContent = !state.mounted ? '' : state.readOnly ? 'Read only' : info.staged ? info.staged.toLocaleString() + ' staged' : ''
@@ -153,6 +167,7 @@ async function browseTapes(directory = state.library, offset = 0) {
 }
 
 async function openTape(action, path) {
+	requireIdleUploads()
 	await post('tape/' + action, action === 'create' ? { path, redundancy: $('new-tape-parity').checked }
 		: { path, readOnly: $('open-read-only').checked })
 	$('directory').value = ''
@@ -708,43 +723,58 @@ async function inspectFile(path) {
 	}
 }
 
-async function upload(id) {
-	const input = $(id)
-	const directory = archiveDirectory()
-	const selected = [...input.files]
-	let uploaded = 0
+function renderUploads(jobs) {
+	$('uploads').hidden = !jobs.length
+	const pending = jobs.filter(job => job.status === 'queued' || job.status === 'uploading')
+	const finished = jobs.filter(job => job.status === 'failed' || job.status === 'complete')
+	let position = 0
+	$('upload-jobs').replaceChildren(...[...pending, ...finished].map(job => {
+		const row = element('div', undefined, 'upload-job')
+		row.dataset.status = job.status
+		const heading = element('div', undefined, 'inline between wrap')
+		heading.append(element('strong', job.name), element('span', `${job.uploaded.toLocaleString()} / ${job.total.toLocaleString()} files`, 'upload-count'))
+		const status = job.status === 'queued' ? `Queued #${++position}` : { uploading: 'Uploading', complete: 'Complete', failed: 'Failed' }[job.status]
+		row.append(heading, element('small', `${status} · ${job.directory || 'Tape root'}`))
+		if (job.error) row.append(element('small', job.error))
+		if (job.status !== 'queued') {
+			const bar = element('progress')
+			bar.max = job.total
+			bar.value = job.uploaded
+			bar.setAttribute('aria-label', `Files uploaded for ${job.name}`)
+			row.append(bar)
+		}
+		return row
+	}))
+}
+
+function selectUpload(event) {
+	const input = event.currentTarget
+	const files = [...input.files]
+	input.value = ''
+	if (!files.length) return
 	try {
-		for (const file of selected) if (file.size > 12 * 1024 ** 2) throw new Error(file.name + ' exceeds the 12 MiB browser upload limit.')
-		let form = new FormData()
-		let paths = []
-		let size = 0
-		async function sendBatch() {
-			if (!paths.length) return
-			form.append('paths', JSON.stringify(paths))
-			const result = await request('upload', { method: 'POST', form })
-			uploaded += result.files
-			notify('Uploaded ' + uploaded + ' of ' + selected.length + ' files.')
-			form = new FormData()
-			paths = []
-			size = 0
-		}
-		for (const file of selected) {
-			if (paths.length >= 128 || size + file.size > 24 * 1024 ** 2) await sendBatch()
-			paths.push([directory, file.webkitRelativePath || file.name].filter(Boolean).join('/'))
-			form.append('files', file, file.name)
-			size += file.size
-		}
-		await sendBatch()
+		uploadQueue.add(files, archiveDirectory(), state.mountId)
+		notify('')
+	} catch (error) { notify(error.message, true) }
+}
+
+function requireIdleUploads() {
+	if (uploadQueue.running) throw new Error('Wait for the upload queue to finish before changing tapes.')
+}
+
+async function refreshAfterUploads() {
+	if (!uploadsNeedRefresh || uploadQueue.running || state.busy) return
+	uploadsNeedRefresh = false
+	state.busy = true
+	try {
+		await refresh()
+		if (state.mounted && state.view === 'files') await browse()
 	} catch (error) {
-		if (uploaded) {
-			await refresh()
-			await browse()
-			throw new Error('Uploaded ' + uploaded + ' files before stopping. ' + error.message)
-		}
-		throw error
-	} finally { input.value = '' }
-	await refresh()
-	await browse()
+		notify('Could not refresh the archive. ' + error.message, true)
+	} finally {
+		state.busy = false
+		void refreshAfterUploads()
+	}
 }
 
 async function openSQLite() {
@@ -872,8 +902,7 @@ on('index', async () => {
 })
 on('browse-form', () => browse(), 'submit')
 on('next-files', () => browse(state.fileAfter))
-on('upload', () => upload('upload'), 'change')
-on('upload-folder', () => upload('upload-folder'), 'change')
+for (const id of ['upload', 'upload-folder']) $(id).addEventListener('change', selectUpload)
 on('file-remove', async () => {
 	const path = state.file
 	const result = await request('file', { method: 'DELETE', params: { path } })
@@ -917,7 +946,13 @@ on('create-tape', () => {
 	const filename = value('new-tape-name')
 	return openTape('create', [state.library, /\.tape$/i.test(filename) ? filename : filename + '.tape'].filter(Boolean).join('/'))
 }, 'submit')
-on('eject', async () => { await post('tape/eject'); await refresh(); await showView('library'); notify('Tape ejected.') })
+on('eject', async () => {
+	requireIdleUploads()
+	await post('tape/eject')
+	await refresh()
+	await showView('library')
+	notify('Tape ejected.')
+})
 on('review', () => showView('changes'))
 on('more-changes', () => reviewChanges(state.stagedOffset))
 on('flush', async () => {
@@ -971,6 +1006,7 @@ async function showPreview() {
 	}).join('\n')
 }
 async function maintain(route, wait, summarize, input) {
+	if (route === 'recover') requireIdleUploads()
 	$('operation-summary').textContent = wait
 	$('maintenance-result').textContent = ''
 	tapeMap.maintenance = true

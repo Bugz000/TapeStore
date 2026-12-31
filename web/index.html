@@ -6,6 +6,7 @@
   <title>TapeStore Workspace</title>
   <link rel="stylesheet" href="/style.css">
   <script src="/maintenance.js" defer></script>
+  <script src="/uploads.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -92,6 +93,10 @@
           <label class="file-button">Upload files<input id="upload" type="file" multiple></label>
           <label class="file-button">Upload folder<input id="upload-folder" type="file" webkitdirectory multiple></label>
         </div></div>
+        <section id="uploads" class="panel upload-queue" aria-labelledby="uploads-title" hidden>
+          <h2 id="uploads-title">Uploads</h2>
+          <div id="upload-jobs"></div>
+        </section>
         <div class="file-workspace">
           <article class="panel">
             <div id="file-path" class="breadcrumbs" aria-label="Current directory"></div>
