@@ -204,7 +204,7 @@ test('shifted files use exact bounded one-hop deltas and can disable them', () =
 	}
 })
 
-test('unrecoverable data aborts compaction without overwriting the tape', () => {
+test('compaction leaves the tape unchanged when a changed segment index cannot be verified', () => {
 	const { file } = fixture('unrecoverable')
 	const store = TapeStore.open(file)
 	try {

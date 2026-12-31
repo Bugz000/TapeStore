@@ -58,6 +58,130 @@ test('native recovery handles corrupted metadata, inserted bytes, and removed ro
 	} finally { store.close(false) }
 })
 
+test('five missing rows are fifteen cells, and a binary recovery copy restores the complete layout', () => {
+	const file = path.join(scratch, 'five-missing.tape')
+	const destination = path.join(scratch, 'five-restored.bin')
+	const bytes = Buffer.concat(Array.from({ length: 400 }, (_, i) => crypto.createHash('sha256').update('missing:' + i).digest()))
+	TapeStore.bulkLoad(file, [{ path: 'data.bin', value: bytes }], { compressionMethod: 'none', dictionary: false })
+	const original = fs.readFileSync(file)
+	const tape = TapeStore.open(file)
+	const groupCount = tape.info.groupCount
+	tape.close(false)
+	const { rowSequence } = TapeStore.rowGeometry()
+	const missing = new Set([0, 1, 2, 3, 4].map(i => rowSequence(i, 3, groupCount)))
+	const pieces = []
+	for (let start = 0; start < original.length; start += 128) if (!missing.has(start / 128)) pieces.push(original.subarray(start, start + 128))
+	const damage = Buffer.concat(pieces)
+	fs.writeFileSync(file, damage)
+	const damaged = TapeStore.open(file)
+	try {
+		const audit = damaged.verify()
+		assert.equal(audit.missing_rows, 5)
+		assert.equal(audit.damaged_rows, 0)
+		assert.equal(audit.damaged_cells, 15)
+		assert.equal(audit.repaired_groups, 5)
+		const recovered = damaged.recoverBinary(destination)
+		assert.equal(recovered.records, 1)
+		assert.equal(recovered.recovered_rows, 5)
+		assert.equal(recovered.omitted_records, 0)
+		assert.deepEqual(fs.readFileSync(destination), original)
+		assert.deepEqual(fs.readFileSync(file), damage)
+		const repair = damaged.repair()
+		assert.equal(repair.repaired_rows, 5)
+		assert.equal(repair.reconstructed_rows, 5)
+		assert.equal(repair.recovery_required, false)
+		assert.deepEqual(fs.readFileSync(file), original)
+		assert.deepEqual(fs.readFileSync(repair.previous), damage)
+	} finally { damaged.close(false) }
+	fs.writeFileSync(file, damage)
+	const compact = TapeStore.open(file)
+	try {
+		const result = compact.maintain()
+		assert.equal(result.layout_restored, true)
+		assert.equal(result.repaired_rows, 5)
+		assert.equal(compact.verify().affected_rows, 0)
+		assert.deepEqual(fs.readFileSync(result.previous), damage)
+	} finally { compact.close(false) }
+})
+
+test('repair restores later groups, salvages readable files, and preserves a backup when parity is exceeded', () => {
+	const file = path.join(scratch, 'partial-repair.tape')
+	const dest = path.join(scratch, 'partial-salvage.bin')
+	const records = [
+		{ path: 'lost.bin', value: crypto.randomBytes(7000) },
+		{ path: 'saved.bin', value: crypto.randomBytes(2000) }
+	]
+	TapeStore.bulkLoad(file, records, { compressionMethod: 'none', dictionary: false, deduplicateBlocks: false })
+	const original = fs.readFileSync(file)
+	const damaged = Buffer.from(original)
+	const healthy = TapeStore.open(file, { readOnly: true })
+	const { groupCount } = healthy.info
+	healthy.close(false)
+	const { rowSequence } = TapeStore.rowGeometry()
+	for (let stripe = 0; stripe < 16; stripe++) damaged[rowSequence(1, stripe, groupCount) * 128] ^= 1
+	damaged[rowSequence(1, 0, groupCount) * 128 + 32] ^= 1
+	const later = rowSequence(8, 0, groupCount) * 128
+	damaged[later] ^= 1
+	fs.writeFileSync(file, damaged)
+	const tape = TapeStore.open(file)
+	try {
+		const salvage = tape.recoverBinary(dest)
+		assert.deepEqual(salvage.omitted.map(entry => entry.path), ['lost.bin'])
+		assert.equal(salvage.records, 1)
+		const rescued = TapeStore.open(dest, { readOnly: true })
+		try {
+			assert.deepEqual(rescued.get('saved.bin').data, records[1].value)
+			assert.equal(rescued.get('lost.bin'), null)
+			assert.equal(rescued.verify().affected_rows, 0)
+		} finally { rescued.close(false) }
+		const result = tape.repair()
+		assert.equal(result.repaired_rows, 1)
+		assert.deepEqual(result.omitted.map(({ path }) => path), ['lost.bin'])
+		assert.equal(fs.readFileSync(result.previous)[later], original[later])
+		assert.equal(tape.get('lost.bin'), null)
+		assert.deepEqual(tape.get('saved.bin').data, records[1].value)
+		assert.equal(tape.verify().affected_rows, 0)
+		const compactPath = path.join(scratch, 'partial-compact.tape')
+		fs.copyFileSync(result.previous, compactPath)
+		const compact = TapeStore.open(compactPath)
+		try {
+			assert.deepEqual(compact.maintain().omitted.map(({ path }) => path), ['lost.bin'])
+			assert.equal(compact.verify().affected_rows, 0)
+			assert.deepEqual(compact.get('saved.bin').data, records[1].value)
+		} finally { compact.close(false) }
+	} finally { tape.close(false) }
+})
+
+test('binary recovery can rebuild an unreadable index from intact frames', () => {
+	const file = path.join(scratch, 'lost-index.tape')
+	const output = path.join(scratch, 'recovered-index.bin')
+	const records = Array.from({ length: 2000 }, (_, i) => ({ path: 'file/' + String(i).padStart(4, '0'), value: 'file value ' + i }))
+	TapeStore.bulkLoad(file, records, { extraDirectories: ['empty'] })
+	const tape = TapeStore.open(file, { readOnly: true })
+	const { groupCount, groupBytes, indexOffset } = tape.info
+	tape.close(false)
+	const last = groupCount - 1
+	assert.ok(indexOffset <= last * groupBytes, 'fixture must have an index-only group')
+	const damaged = fs.readFileSync(file)
+	const { rowSequence } = TapeStore.rowGeometry()
+	for (let stripe = 0; stripe < 16; stripe++) damaged[rowSequence(last, stripe, groupCount) * 128] ^= 1
+	damaged[rowSequence(last, 0, groupCount) * 128 + 32] ^= 1
+	fs.writeFileSync(file, damaged)
+	assert.throws(() => TapeStore.open(file, { readOnly: true }), /repair capacity/)
+	const recovered = TapeStore.open(file, { readOnly: true, recoverIndex: true })
+	try {
+		const result = recovered.recoverBinary(output)
+		assert.equal(result.rebuilt_indexes, 1)
+		assert.equal(result.records, records.length)
+		assert.equal(result.omitted_records, 0)
+		const copy = TapeStore.open(output, { readOnly: true })
+		try {
+			assert.equal(copy.stat('empty').kind, 'directory')
+			assert.deepEqual([...copy.scan()].map(record => record.data.toString()), records.map(record => record.value))
+		} finally { copy.close(false) }
+	} finally { recovered.close(false) }
+})
+
 test('both legacy carriers append homogeneously and migrate to a verified binary copy', () => {
 	const { file, stats } = fixture('migration')
 	const text = TapeStore.preview(file, stats.rows)

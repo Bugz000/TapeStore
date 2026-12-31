@@ -1167,6 +1167,19 @@ function repairGroup(group, shards, bad, report, parityUsed) {
 	return true
 }
 
+function unreadableGroup(message) {
+	const error = new Error(message)
+	error.code = 'TAPE_GROUP'
+	return error
+}
+
+function repairStatus(audit) {
+	return { missing_rows: audit.missing_rows, remaining_damaged_rows: audit.damaged_rows, remaining_damaged_cells: audit.damaged_cells,
+		unrecoverable_groups: audit.unrecoverable_groups, unreadable_records: audit.unreadable_records ?? 0,
+		first_affected_row: audit.first_affected_row, verified: audit.repairable,
+		recovery_required: !audit.repairable || audit.affected_rows > 0 || audit.geometry_issues > 0 }
+}
+
 class TapeStore {
 	constructor(filePath, fd, options = {}) {
 		this.filePath = path.resolve(filePath)
@@ -1184,6 +1197,7 @@ class TapeStore {
 		this.windows = new Map()
 		this.windowCacheCount = Math.max(1, Math.min(64, Math.floor(Number(options.windowCacheCount) || 8)))
 		this.dictionary = null
+		this.rebuiltRecoveryIndex = false
 		this.start = undefined
 		this.end = undefined
 		this.info = null
@@ -1939,7 +1953,11 @@ class TapeStore {
 			if (!this.options.skipIndex) {
 				part.openReadAhead = readAhead
 				try {
-					part._loadIndex()
+					try { part._loadIndex() }
+					catch (error) {
+						if (!this.options.recoverIndex) throw error
+						part._recoverIndexFromFrames()
+					}
 					if (readAhead && segments.length === 1) part._primePages()
 				} finally {
 					part.openReadAhead = null
@@ -2184,6 +2202,10 @@ class TapeStore {
 		const rowBytes = this.rowLayout.bytes
 		const buffer = Buffer.allocUnsafe(rowBytes)
 		let present = 0
+		const audit = report.present_rows !== undefined
+		const markAffected = sequence => {
+			report.first_affected_sequence = Math.min(report.first_affected_sequence ?? sequence, sequence)
+		}
 		for (let stripe = 0; stripe < PARITY_SHARDS; stripe++) {
 			const sequence = window.sequence + stripe * window.count + physical - first
 			const local = (sequence - window.sequence) * rowBytes
@@ -2199,26 +2221,31 @@ class TapeStore {
 					this.windows.clear()
 					return this._readGroup(group, report, checkParity, repair, trace)
 				}
+				if (audit) markAffected(sequence)
 				continue
 			}
 			present++
+			if (audit && (!row.data[0] || !row.data[1] || !row.thirdCell)) {
+				report.damaged_rows++
+				markAffected(sequence)
+			}
 			shards[stripe * cellsPerRow] = row.data[0]
 			shards[stripe * cellsPerRow + 1] = row.data[1]
 			shards[redundant ? DATA_SHARDS + stripe : stripe * cellsPerRow + 2] = row.thirdCell
 		}
 		const bad = []
-		if (report.present_rows !== undefined) report.present_rows += present
+		if (audit) report.present_rows += present
 		const targetCells = redundant && !checkParity ? DATA_SHARDS : TOTAL_SHARDS
 		for (let i = 0; i < targetCells; i++) if (!shards[i]) bad.push(i)
 		if (bad.length && !redundant) {
 			report.damaged_cells += bad.length
 			report.unrecoverable_groups++
-			throw new Error('group ' + group + ' has ' + bad.length + ' invalid data cells and no recovery parity')
+			throw unreadableGroup('group ' + group + ' has ' + bad.length + ' invalid data cells and no recovery parity')
 		}
 		if (bad.length && !checkParity) return this._readGroup(group, report, true)
 		const parityUsed = trace && bad.length ? [] : undefined
-		if (bad.length && !repairGroup(group, shards, bad, report, parityUsed)) throw new Error(report.error)
-		if (bad.length) repair?.(shards, bad, parityUsed)
+		if (bad.length && !repairGroup(group, shards, bad, report, parityUsed)) throw unreadableGroup(report.error)
+		repair?.(shards, bad, parityUsed)
 		return Buffer.concat(redundant ? shards.slice(0, DATA_SHARDS) : shards, groupBytes)
 	}
 
@@ -2248,6 +2275,7 @@ class TapeStore {
 	*_sourceBatches(report, options, groupLimit) {
 		const every = Math.max(1, Number(options?.progressEvery) || Math.ceil(groupLimit / 100))
 		for (let group = 0; group < groupLimit; group++) {
+			if (options) report.next_group = group + 1
 			const data = this._readGroup(group, report, Boolean(options))
 			if ((group + 1) % every === 0 || group + 1 === groupLimit) {
 				options?.progress?.({ phase: this.info.redundant ? 'verify-parity' : 'verify-cells', groups: group + 1, total_groups: groupLimit })
@@ -2325,6 +2353,18 @@ class TapeStore {
 		if (!entries) entries = this._decodeIndex(this._readRange(indexOffset, length))
 		this._setIndex(entries)
 		if (typeof this.options.progress === 'function') this.options.progress({ phase: 'index-load', stage: 'complete', records: this.records.size, completion_percent: 100 })
+	}
+
+	_recoverIndexFromFrames() {
+		const entries = []
+		for (const { frame, record, offset, length, pageOffset, headerBytes } of this._scanFrames()) {
+			const decoded = record ? this._checkDirectoryRecord(record) : this._decodeFrame(frame, { frameOffset: offset, pageOffset }, headerBytes)
+			const { id, sequence, kind } = decoded
+			entries.push({ id, sequence, kind, path: decoded.path + (kind === 'directory' ? '/' : ''), frameOffset: offset, frameLength: length,
+				pageOffset, pageLength: pageOffset === undefined ? undefined : record?.rawLength ?? frame.length })
+		}
+		this._setIndex(entries.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+		this.rebuiltRecoveryIndex = true
 	}
 
 	_decodeIndex(block) {
@@ -2684,12 +2724,16 @@ class TapeStore {
 		if (this.segments) {
 			const segments = this.segments.map(part => part.verify(options))
 			return { ...segments.reduce((total, part) => {
-				for (const key of ['rows', 'missing_rows', 'damaged_cells', 'repaired_groups', 'unrecoverable_groups', 'verified_records']) total[key] = (total[key] || 0) + (part[key] || 0)
+				const { first_affected_sequence } = part
+				if (total.first_affected_row === undefined && first_affected_sequence !== undefined)
+					total.first_affected_row = (total.rows ?? 0) + first_affected_sequence
+				for (const key of ['rows', 'missing_rows', 'damaged_rows', 'affected_rows', 'damaged_cells', 'repaired_groups', 'unrecoverable_groups',
+					'verified_records', 'unreadable_records', 'physical_byte_delta', 'geometry_issues']) total[key] = (total[key] || 0) + (part[key] || 0)
 				return total
 			}, {}), redundancy: this.describe().redundancy, payload_recovery: segments.every(part => part.payload_recovery),
 				repairable: segments.every(part => part.repairable), segments }
 		}
-		const report = { present_rows: 0, damaged_cells: 0, repaired_groups: 0, unrecoverable_groups: 0, verified_records: 0 }
+		const report = { present_rows: 0, damaged_rows: 0, damaged_cells: 0, repaired_groups: 0, unrecoverable_groups: 0, verified_records: 0, next_group: 0 }
 		try {
 			this.groupCache?.clear()
 			this.blockCache.clear()
@@ -2709,29 +2753,168 @@ class TapeStore {
 			}
 			if (frames !== this.indexEntries.length) throw new Error('frame count disagrees with tape index')
 		} catch (error) {
-			report.error = error.message
+			report.error ??= error.message
+			// An unreadable frame or group can stop the record scanner. Still audit every remaining stripe.
+			for (let group = report.next_group; group < this.info.groupCount; group++) {
+				try { this._readGroup(group, report, true) }
+				catch (failure) { if (failure.code !== 'TAPE_GROUP') throw failure }
+			}
+			report.verified_records = 0
+			report.unreadable_records = 0
+			for (const { kind, path } of this.indexEntries) {
+				if (kind !== 'record') continue
+				try { this.get(path); report.verified_records++ }
+				catch { report.unreadable_records++ }
+			}
 		}
 		this.stats.damaged_cells = report.damaged_cells
 		this.stats.repaired_groups = report.repaired_groups
-		return { rows: this.rows.length, missing_rows: report.error ? null : this.rows.length - report.present_rows,
+		const missing = this.rows.length - report.present_rows
+		const physicalDelta = this.end - this.start - this.rows.length * this.rowLayout.bytes
+		const { next_group, ...details } = report
+		return { rows: this.rows.length, missing_rows: missing, affected_rows: missing + report.damaged_rows,
+			first_affected_row: report.first_affected_sequence,
 			redundancy: this.info.redundant ? 'reed-solomon' : 'none', payload_recovery: this.info.redundant,
-			physical_byte_delta: this.end - this.start - this.rows.length * this.rowLayout.bytes, ...report, repairable: !report.error }
+			physical_byte_delta: physicalDelta, geometry_issues: Number(physicalDelta !== 0 || this.rows.reordered.size > 0), ...details, repairable: !report.error }
 	}
 
 	repair(options = {}) {
 		this.assertOpen()
 		if (this.readOnly || this.pending.size) throw new Error('repair requires a writable tape with no staged writes')
-		return this._withWriteLock(() => {
-			const audit = this.verify(options)
-			if (!audit.repairable) throw new Error(audit.error || audit.segments?.find(part => part.error)?.error || 'tape has unrecoverable damage')
-			if (!audit.damaged_cells) return { repaired_rows: 0, repaired_cells: 0, missing_rows: 0, verified: true }
-			return this._repairSlots(audit, options)
-		}, true)
+		return this._withWriteLock(() => this._repairAndRestore(options), true)
+	}
+
+	_repairAndRestore(options) {
+		const audit = this.verify(options)
+		const repair = audit.damaged_cells ? this._repairSlots(audit, options) :
+			{ ...repairStatus(audit), repaired_rows: 0, repaired_cells: 0, reconstructed_rows: 0, reconstructed_cells: 0 }
+		if (!repair.recovery_required && !(this.segments || [this]).some(part => part.rebuiltRecoveryIndex)) return repair
+
+		// Inserting a missing row shifts every subsequent physical row. Stage a verified
+		// replacement before changing the live path, and keep the old inode as a backup.
+		const stage = this.filePath + '.restore-' + crypto.randomUUID() + '.tmp'
+		try {
+			const remaining = repair.repaired_rows ? { ...audit, repairable: repair.verified, missing_rows: repair.missing_rows,
+				damaged_rows: repair.remaining_damaged_rows, affected_rows: repair.missing_rows + repair.remaining_damaged_rows } : audit
+			const result = this._buildRecovery(stage, this.rowLayout, remaining, options)
+			this._checkWriteSnapshot()
+			const previous = this.filePath + '.before-recovery-' + crypto.randomUUID() + '.bak'
+			fs.linkSync(this.filePath, previous)
+			this.close(false)
+			let installed = false
+			try {
+				fs.renameSync(stage, this.filePath)
+				installed = true
+			} finally {
+				if (!installed) fs.rmSync(previous, { force: true })
+				this._reload()
+			}
+			options.progress?.({ phase: 'recovery-installed', records: result.records, omitted_records: result.omitted_records })
+			return { ...repair, ...result, previous, layout_restored: true,
+				repaired_rows: result.exact_rows ? audit.affected_rows : repair.repaired_rows,
+				missing_rows: 0, remaining_damaged_rows: 0, remaining_damaged_cells: 0,
+				unreadable_records: 0, unrecoverable_groups: 0, first_affected_row: undefined, recovery_required: false }
+		} finally { fs.rmSync(stage, { force: true }) }
+	}
+
+	recoverBinary(destination, options = {}) {
+		this.assertOpen()
+		if (this.pending.size) throw new Error('commit or discard staged writes before recovering a copy')
+		const target = path.resolve(destination)
+		if (fs.existsSync(target)) throw new Error('recovery output already exists; choose another path')
+		this._checkWriteSnapshot()
+		const stage = target + '.recover-' + crypto.randomUUID() + '.tmp'
+		try {
+			const result = this._buildRecovery(stage, ROW_LAYOUTS.binary, this.verify(options), options)
+			this._checkWriteSnapshot()
+			fs.linkSync(stage, target)
+			return result
+		} finally { fs.rmSync(stage, { force: true }) }
+	}
+
+	_buildRecovery(stage, layout, audit, options) {
+		const oldParts = this.segments || [this]
+		const rebuiltIndexes = oldParts.filter(part => part.rebuiltRecoveryIndex).length
+		const exact = audit.repairable && !rebuiltIndexes
+		const omitted = []
+		let records = 0
+		let check
+		try {
+			if (exact) {
+				this._writeRecoveredRows(stage, layout, options)
+				records = this.indexEntries.filter(entry => entry.kind === 'record').length
+			} else {
+				const source = this
+				const directories = source.indexEntries.filter(entry => entry.kind === 'directory').map(entry => entry.path)
+				function* readableFiles() {
+					let examined = 0
+					for (const entry of source.indexEntries) {
+						if (entry.kind !== 'record') continue
+						let record
+						try { record = source.get(entry.path) }
+						catch (error) { omitted.push({ path: entry.path, reason: error.message }) }
+						if (++examined % 128 === 0) options.progress?.({ phase: 'recover-files', records: examined })
+						if (!record) continue
+						records++
+						yield { ...record, value: record.data }
+					}
+				}
+				TapeStore._writeTape(stage, readableFiles(), { extraDirectories: directories, compressionMethod: 'brotli',
+					compressionLevel: DEFAULT_BROTLI_QUALITY, redundancy: true }, layout)
+			}
+			options.progress?.({ phase: 'recover-verifying', records })
+			check = TapeStore.open(stage, { readOnly: true, prefetchPages: false })
+			const verified = check.verify()
+			const newParts = check.segments || [check]
+			const liveRecords = check.indexEntries.filter(entry => entry.kind === 'record').length
+			if (!verified.repairable || verified.affected_rows || verified.geometry_issues || liveRecords !== records ||
+				exact && (oldParts.length !== newParts.length || newParts.some((part, i) => part.indexDigest !== oldParts[i].indexDigest))) {
+				throw new Error('recovery output failed verification')
+			}
+			return { records, omitted_records: omitted.length, omitted, source_bytes: this.openSize, tape_bytes: check.openSize,
+				exact_rows: exact, rebuilt_indexes: rebuiltIndexes, recovered_rows: exact ? audit.affected_rows : 0,
+				source_missing_rows: audit.missing_rows, source_damaged_rows: audit.damaged_rows, verified: true }
+		} finally { check?.close(false) }
+	}
+
+	_writeRecoveredRows(target, layout, options) {
+		const fd = fs.openSync(target, 'wx')
+		const parts = this.segments || [this]
+		const total = parts.reduce((sum, part) => sum + part.info.groupCount, 0)
+		let completed = 0
+		try {
+			for (const part of parts) {
+				const { archiveId, groupCount, sourceLength, indexOffset, redundant } = part.info
+				const cellsPerRow = redundant ? 2 : 3
+				const report = { damaged_cells: 0, repaired_groups: 0, unrecoverable_groups: 0 }
+				for (let first = 0; first < groupCount; first += WINDOW_GROUPS) {
+					const count = Math.min(WINDOW_GROUPS, groupCount - first)
+					const window = Buffer.allocUnsafe(count * PARITY_SHARDS * layout.bytes)
+					for (let local = 0; local < count; local++) {
+						const group = (first + local + groupCount - Math.floor(groupCount / 2)) % groupCount
+						part._readGroup(group, report, true, shards => {
+							for (let stripe = 0; stripe < PARITY_SHARDS; stripe++) {
+								const cell = stripe * cellsPerRow
+								const row = TapeStore._rowBuffer(archiveId, group, stripe, sourceLength, indexOffset, shards[cell], shards[cell + 1],
+									shards[redundant ? DATA_SHARDS + stripe : cell + 2], redundant, layout, false)
+								row.copy(window, (stripe * count + local) * layout.bytes)
+							}
+						})
+					}
+					writeAll(fd, window, null)
+					completed += count
+					options.progress?.({ phase: 'recover-rows', groups: completed, total_groups: total })
+				}
+			}
+			fs.fsyncSync(fd)
+		} finally { fs.closeSync(fd) }
 	}
 
 	_repairSlots(audit, options) {
 		let repairedRows = 0
 		let repairedCells = 0
+		let reconstructedRows = 0
+		let reconstructedCells = 0
 		let tracedGroups = 0
 		let remainingGroups = 0
 		const parts = this.segments || [this]
@@ -2746,7 +2929,8 @@ class TapeStore {
 				const report = { damaged_cells: 0, repaired_groups: 0, unrecoverable_groups: 0 }
 				for (let group = 0; group < groupCount; group++) {
 					const trace = options.trace && tracedGroups < 64
-					part._readGroup(group, report, true, (shards, bad, parityUsed) => {
+					const writeRecovered = (shards, bad, parityUsed) => {
+						if (!bad.length) return
 						const byStripe = new Map()
 						const targets = []
 						for (const cell of bad) {
@@ -2763,7 +2947,11 @@ class TapeStore {
 								const column = cell < DATA_SHARDS ? (cell % 2) * TAPE_SYMBOL_BYTES : 2 * TAPE_SYMBOL_BYTES
 								targets.push({ cell, stripe, column, row_offset: offset < 0 ? null : offset, hex: shards[cell].toString('hex') })
 							}
-							if (offset < 0) continue
+							if (offset < 0) {
+								reconstructedRows++
+								reconstructedCells += cells.length
+								continue
+							}
 							if (readInto(this.fd, original, layout.bytes, offset) !== layout.bytes) throw new Error('tape changed during physical repair')
 							const restored = TapeStore._rowBuffer(archiveId, group, stripe, sourceLength, indexOffset,
 								shards[2 * stripe], shards[2 * stripe + 1], shards[DATA_SHARDS + stripe], true, layout)
@@ -2786,20 +2974,20 @@ class TapeStore {
 								data_sample: { cell: intact, hex: shards[intact].toString('hex') },
 								surviving_data_cells: DATA_SHARDS - bad.filter(cell => cell < DATA_SHARDS).length })
 						} else if (options.trace) remainingGroups++
-					}, trace)
+					}
+					try { part._readGroup(group, report, true, writeRecovered, trace) }
+					catch (error) { if (error.code !== 'TAPE_GROUP') throw error }
 					if ((group + 1) % 1024 === 0 || group + 1 === groupCount) options.progress?.({ phase: 'repair', segment: i + 1, groups: group + 1, total_groups: groupCount })
 				}
 			}
 		} finally {
-			fs.fsyncSync(this.fd)
-			this._reload()
+			if (repairedRows) { fs.fsyncSync(this.fd); this._reload() }
 		}
 		if (options.trace) options.progress?.({ phase: 'repair-durable', repaired_rows: repairedRows, repaired_cells: repairedCells,
-			omitted_groups: remainingGroups })
-		const remaining = this.verify(options)
-		if (!remaining.repairable) throw new Error(remaining.error || 'tape failed verification after repair')
-		return { repaired_rows: repairedRows, repaired_cells: repairedCells, missing_rows: remaining.missing_rows,
-			remaining_damaged_cells: remaining.damaged_cells, verified: true }
+			reconstructed_rows: reconstructedRows, omitted_groups: remainingGroups })
+		const remaining = repairedRows ? this.verify(options) : audit
+		return { ...repairStatus(remaining), repaired_rows: repairedRows, repaired_cells: repairedCells,
+			reconstructed_rows: reconstructedRows, reconstructed_cells: reconstructedCells }
 	}
 
 	_matchesFrame(meta, { offset, length, pageOffset, frame, record }) {
@@ -3026,10 +3214,13 @@ class TapeStore {
 		this.maintenancePlan(options.workspaceBytes)
 		return this._withWriteLock(() => {
 			if (!this.info && !this.segments) return { changed: false, tape_bytes: 0 }
-			const audit = this.verify(options)
-			if (!audit.repairable) throw new Error(audit.error || audit.segments?.find(part => part.error)?.error || 'tape has unrecoverable damage')
-			const repair = audit.damaged_cells ? this._repairSlots(audit, options) : { repaired_rows: 0, missing_rows: 0 }
-			return this._compactSuffix(options, repair)
+			const before = this.openSize
+			const repair = this._repairAndRestore(options)
+			if (repair.layout_restored && !repair.exact_rows)
+				return { ...repair, changed: true, before_bytes: before, reclaimed_bytes: Math.max(0, before - this.openSize) }
+			const compacted = this._compactSuffix(options, repair)
+			return { ...compacted, changed: Boolean(compacted.changed || repair.layout_restored || repair.repaired_rows),
+				before_bytes: before, reclaimed_bytes: Math.max(0, before - this.openSize) }
 		}, true)
 	}
 
@@ -3117,8 +3308,10 @@ class TapeStore {
 		try {
 			const result = TapeStore._writeTape(temp, records(), { ...this.options, ...effective, extraDirectories: directories, maxTapeBytes: regionLimit, segmentId,
 				maxSourceSpoolBytes: regionLimit }, this.rowLayout)
-			if (result.tape_bytes > oldBytes) return { ...unchanged, deferred: 'optimized region would expand' }
-			if (result.tape_bytes === oldBytes && parts.length - first === 1 && !repair.missing_rows && !applied && !options.force) return unchanged
+			if (result.tape_bytes > oldBytes) return { ...unchanged, deferred: repair.recovery_required
+				? 'Restoring this region requires more tape space. Recover a binary copy to restore its missing rows.'
+				: 'optimized region would expand' }
+			if (result.tape_bytes === oldBytes && parts.length - first === 1 && !repair.recovery_required && !applied && !options.force) return unchanged
 			const staged = TapeStore.open(temp, { readOnly: true, prefetchPages: false })
 			try {
 				const report = staged.verify()
@@ -3171,7 +3364,8 @@ class TapeStore {
 				seal_offset: transaction.seal.start, seal_bytes: transaction.seal.end - transaction.seal.start })
 			this._finishMaintenance(transaction, options.progress, options.trace)
 			this._reload()
-			return { ...result, ...repair, changed: true, before_bytes: size, tape_bytes: this.openSize, reclaimed_bytes: size - this.openSize,
+			const finalDamage = repair.recovery_required ? repairStatus(this.verify(options)) : {}
+			return { ...result, ...repair, ...finalDamage, changed: true, before_bytes: size, tape_bytes: this.openSize, reclaimed_bytes: size - this.openSize,
 				workspace_bytes: workspace, temporary_tape_growth: growth, optimized_segments: parts.length - first, prefix_segments: first,
 				settings_applied: applied, verified: true }
 		} catch (error) {

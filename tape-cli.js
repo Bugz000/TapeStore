@@ -19,10 +19,11 @@ const HELP = `Usage: node tape-cli.js <command> <tape> [arguments]
   mv <tape> <old-path> <new-path>         Move a file in one transaction
   verify <tape>                          Check rows, parity, index and content
   rebuild-index <tape>                   Reconstruct indexes from frames
-  repair <tape>                          Restore damaged cells in known physical slots
+  repair <tape>                          Restore recoverable data and rebuild damaged rows
   compact <tape> [workspace-MiB]         Audit and compact a bounded tape suffix
   settings <tape> [json|reset]           Inspect, queue or cancel compaction settings
   migrate-binary <tape> <new-tape>        Verify a legacy tape and make a binary copy
+  recover-binary <tape> <new-tape>        Recover verified data into a new binary tape
   migrate-utf16le <tape> <new-tape>       Convert legacy UTF-8 to UTF-16LE
   preview <tape> [rows] [braille|hex]    Display the stored row values
 
@@ -60,10 +61,17 @@ async function run([command, file, ...args]) {
 		json(TapeStore.migrateBinary(file, args[0]))
 		return
 	}
+	if (command === 'recover-binary') {
+		requireArgs(args, 1)
+		const tape = TapeStore.open(file, { readOnly: true, recoverIndex: true })
+		try { json(tape.recoverBinary(args[0])) }
+		finally { tape.close(false) }
+		return
+	}
 	const readOnly = ['ls', 'stat', 'get', 'info', 'extract', 'verify'].includes(command) || command === 'settings' && !args.length
 	let store
 	try {
-		try { store = TapeStore.open(file, { readOnly }) }
+		try { store = TapeStore.open(file, { readOnly, recoverIndex: ['repair', 'compact', 'maintain'].includes(command) }) }
 		catch (error) {
 			if (command !== 'rebuild-index') {
 				if (command === 'verify') process.exitCode = 2
