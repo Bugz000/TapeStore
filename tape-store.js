@@ -61,6 +61,11 @@ const MAX_MAINTENANCE_WORKSPACE = 256 * 1024 * 1024
 const MAINTENANCE_PATH = '@tapestore/settings.json'
 const MAINTENANCE_ID = 'TapeStore maintenance settings v1'
 const MAINTENANCE_CONTENT_TYPE = 'application/vnd.tapestore.settings+json'
+const FILE_CHUNK_BYTES = 16 * 1024 * 1024
+const FILE_CHUNK_PREFIX = '@tapestore/chunks/v1/'
+const FILE_CHUNK_ID = 'TapeStore file chunk v1'
+const FILE_MANIFEST_ID = 'TapeStore chunked file v1'
+const FILE_MANIFEST_TYPE = 'application/vnd.tapestore.chunked-file+json'
 const DEFAULT_BROTLI_QUALITY = 6
 const MAINTENANCE_DEFAULTS = Object.freeze({ compressionMethod: 'brotli', compressionLevel: DEFAULT_BROTLI_QUALITY, pageRecords: 24,
 	deduplicateRecords: true, deltaRecords: false, deduplicateBlocks: true, jsonColumnPages: true, binaryHexPages: true, pagePathReferences: true,
@@ -356,7 +361,7 @@ function regionDigest(fd, start, end) {
 	return hash.digest('hex')
 }
 
-function tapeLock(file, action) {
+function acquireTapeLock(file) {
 	const name = file + '.lock'
 	let fd
 	try { fd = fs.openSync(name, 'wx') }
@@ -376,13 +381,84 @@ function tapeLock(file, action) {
 			fs.unlinkSync(guard)
 		}
 	}
-	try {
-		writeAll(fd, Buffer.from(String(process.pid)), null)
-		return action()
-	} finally {
+	const release = () => {
 		fs.closeSync(fd)
 		fs.unlinkSync(name)
 	}
+	try { writeAll(fd, Buffer.from(String(process.pid)), null) }
+	catch (error) { release(); throw error }
+	return release
+}
+
+function tapeLock(file, action) {
+	const release = acquireTapeLock(file)
+	try { return action() }
+	finally { release() }
+}
+
+function fileWriteJournal(file) { return file + '.streaming-upload.tmp' }
+
+function beginFileWrite(file, fd, start) {
+	const journal = fileWriteJournal(file)
+	const stage = journal + '-' + crypto.randomUUID() + '.tmp'
+	try {
+		const { dev, ino } = fs.fstatSync(fd, { bigint: true })
+		const tail = regionDigest(fd, Math.max(0, start - 128), start)
+		fs.writeFileSync(stage, JSON.stringify({ dev: String(dev), ino: String(ino), start, tail }), { flag: 'wx', flush: true })
+		fs.renameSync(stage, journal)
+	} finally { fs.rmSync(stage, { force: true }) }
+}
+
+function recoverFileWrite(file, fd, readOnly) {
+	const journal = fileWriteJournal(file)
+	if (!fs.existsSync(journal)) return
+	if (readOnly) throw new Error('open the tape writable to finish an interrupted large upload')
+	tapeLock(file, () => {
+		if (!fs.existsSync(journal)) return
+		const { dev, ino, start, tail } = JSON.parse(fs.readFileSync(journal, 'utf8'))
+		const opened = fs.fstatSync(fd, { bigint: true })
+		const current = fs.statSync(file, { bigint: true })
+		if (dev !== String(opened.dev) || ino !== String(opened.ino) || opened.dev !== current.dev || opened.ino !== current.ino ||
+			!Number.isSafeInteger(start) || start < 0 || BigInt(start) > opened.size ||
+			tail !== regionDigest(fd, Math.max(0, start - 128), start)) throw new Error('large upload journal does not match this tape')
+		fs.ftruncateSync(fd, start)
+		fs.fsyncSync(fd)
+		fs.unlinkSync(journal)
+	})
+}
+
+function fileChunkPath(id, index) { return FILE_CHUNK_PREFIX + id + '/' + index.toString(36) }
+
+function isFileChunk(entry) { return entry?.id === FILE_CHUNK_ID && entry.path.startsWith(FILE_CHUNK_PREFIX) }
+
+function hiddenRecord(entry) {
+	return isFileChunk(entry) || entry?.id === MAINTENANCE_ID && entry.path === MAINTENANCE_PATH
+}
+
+function checkFileRange(start, end, size) {
+	if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start || end > size)
+		throw new Error('file byte range is out of bounds')
+}
+
+async function* fileChunks(source, chunkBytes) {
+	let buffer
+	let used = 0
+	for await (const input of source) {
+		const bytes = Buffer.isBuffer(input) ? input : Buffer.from(input)
+		for (let offset = 0; offset < bytes.length;) {
+			buffer ??= Buffer.allocUnsafe(chunkBytes)
+			const count = Math.min(bytes.length - offset, chunkBytes - used)
+			bytes.copy(buffer, used, offset, offset + count)
+			used += count
+			offset += count
+			if (used === chunkBytes) {
+				yield buffer
+				buffer = undefined
+				used = 0
+			}
+		}
+	}
+	if (used) yield buffer.subarray(0, used)
 }
 
 function checkTapeSize(options, size) {
@@ -1759,6 +1835,7 @@ class TapeStore {
 		const absolute = path.resolve(filePath)
 		const fd = fs.openSync(absolute, options.readOnly ? 'r' : 'r+')
 		try {
+			recoverFileWrite(absolute, fd, options.readOnly)
 			const store = new TapeStore(absolute, fd, options)
 			store._openSegments()
 			return store
@@ -2431,7 +2508,7 @@ class TapeStore {
 		this.assertOpen()
 		const key = safeVirtualPath(String(virtualPath).replace(/[\\/]+$/, ''))
 		const item = this._find(key) || this._find(key + '/')
-		return item ? { ...item } : null
+		return item && !isFileChunk(item) ? { ...item } : null
 	}
 
 	describe() {
@@ -2448,7 +2525,7 @@ class TapeStore {
 			row_encoding: this.rowLayout.encoding, row_bytes: this.rowLayout.bytes,
 			redundancy: modes.size === 1 ? modes.values().next().value : 'mixed',
 			segments: this.info || this.segments ? parts.length : 0, rows: parts.reduce((count, part) => count + (part.rows?.length || 0), 0),
-			records: this.indexEntries.filter(item => item.kind === 'record' && !(item.path === MAINTENANCE_PATH && item.id === MAINTENANCE_ID)).length }
+			records: this.indexEntries.filter(item => item.kind === 'record' && !hiddenRecord(item)).length }
 	}
 
 	_redundant() {
@@ -2489,12 +2566,12 @@ class TapeStore {
 		return value
 	}
 
-	get(virtualPath) {
+	_getRecord(virtualPath) {
 		this.assertOpen()
 		const key = safeVirtualPath(virtualPath)
 		const meta = this._find(key)
 		if (!meta || meta.kind !== 'record') return null
-		if (this.segments) return this.segments[meta.segment].get(key)
+		if (this.segments) return this.segments[meta.segment]._getRecord(key)
 		if (meta.pageOffset !== undefined) {
 			const { frame, headerBytes, record } = this._getPageFrame(meta)
 			if (record) return this._readDirectoryRecord(record, meta)
@@ -2502,6 +2579,104 @@ class TapeStore {
 		}
 		const frame = this._readRange(meta.frameOffset, meta.frameLength)
 		return this._decodeFrame(frame, meta)
+	}
+
+	_fileManifest(record) {
+		if (record?.id !== FILE_MANIFEST_ID || record.contentType !== FILE_MANIFEST_TYPE) return null
+		let manifest
+		try { manifest = JSON.parse(record.data) }
+		catch { throw new Error('invalid chunked file manifest') }
+		const { id, size, chunkBytes, digests, sha256: hash, contentType } = manifest ?? {}
+		if (typeof id !== 'string' || !/^[0-9a-f]{32}$/.test(id) || !Number.isSafeInteger(size) ||
+			!Number.isSafeInteger(chunkBytes) || chunkBytes < 1 || chunkBytes > FILE_CHUNK_BYTES || size <= chunkBytes ||
+			!Array.isArray(digests) || digests.length !== Math.ceil(size / chunkBytes) ||
+			!digests.every(digest => typeof digest === 'string' && /^[0-9a-f]{64}$/.test(digest)) ||
+			typeof hash !== 'string' || !/^[0-9a-f]{64}$/.test(hash) || typeof contentType !== 'string')
+			throw new Error('invalid chunked file manifest')
+		return manifest
+	}
+
+	_readFileChunk(manifest, index) {
+		const key = fileChunkPath(manifest.id, index)
+		const entry = this._find(key)
+		if (!isFileChunk(entry) || entry.kind !== 'record') throw new Error('file chunk ' + index + ' is missing')
+		const part = this.segments?.[entry.segment] ?? this
+		try {
+			const chunk = part._getRecord(key)
+			const size = Math.min(manifest.chunkBytes, manifest.size - index * manifest.chunkBytes)
+			if (chunk.rawLength !== size || chunk.payloadSha256 !== manifest.digests[index]) throw new Error('file chunk ' + index + ' failed verification')
+			return chunk.data
+		} finally {
+			// A streaming scan should not retain a read window for every chunk's segment.
+			part.windows.clear()
+			part.groupCache?.clear()
+		}
+	}
+
+	_fileView(record) {
+		const manifest = this._fileManifest(record)
+		if (!manifest) return { ...record, *read(start = 0, end = record.rawLength) {
+			checkFileRange(start, end, record.rawLength)
+			if (start < end) yield record.data.subarray(start, end)
+		} }
+		const store = this
+		return { path: record.path, id: record.path, sequence: record.sequence, kind: 'record', chunked: true,
+			contentType: manifest.contentType, rawLength: manifest.size, payloadSha256: manifest.sha256,
+			*read(start = 0, end = manifest.size) {
+				checkFileRange(start, end, manifest.size)
+				for (let at = start; at < end;) {
+					const index = Math.floor(at / manifest.chunkBytes)
+					const offset = index * manifest.chunkBytes
+					const bytes = store._readFileChunk(manifest, index)
+					const stop = Math.min(end, offset + bytes.length)
+					yield bytes.subarray(at - offset, stop - offset)
+					at = stop
+				}
+			}
+		}
+	}
+
+	openFile(virtualPath) {
+		const key = safeVirtualPath(virtualPath)
+		if (isFileChunk(this._find(key))) return null
+		const record = this._getRecord(key)
+		return record ? this._fileView(record) : null
+	}
+
+	*fileParts(entry) {
+		yield entry
+		if (entry.id !== FILE_MANIFEST_ID) return
+		let manifest
+		try { manifest = this._fileManifest(this._getRecord(entry.path)) }
+		catch { return }
+		if (!manifest) return
+		for (let index = 0; index < manifest.digests.length; index++) {
+			const part = this._find(fileChunkPath(manifest.id, index))
+			if (isFileChunk(part) && part.kind === 'record') yield part
+		}
+	}
+
+	filePartOwner(entry) {
+		if (!isFileChunk(entry)) return entry.path
+		const id = entry.path.slice(FILE_CHUNK_PREFIX.length).split('/')[0]
+		for (const file of this.indexEntries) {
+			if (file.kind !== 'record' || file.id !== FILE_MANIFEST_ID) continue
+			try { if (this._fileManifest(this._getRecord(file.path))?.id === id) return file.path }
+			catch { /* An unreadable manifest cannot identify this part. */ }
+		}
+		return null
+	}
+
+	get(virtualPath) {
+		const key = safeVirtualPath(virtualPath)
+		if (isFileChunk(this._find(key))) return null
+		const record = this._getRecord(key)
+		return record?.id === FILE_MANIFEST_ID && record.contentType === FILE_MANIFEST_TYPE ? this._collectFile(this._fileView(record)) : record
+	}
+
+	_collectFile({ read, ...file }) {
+		if (file.rawLength > 0xffffffff) throw new Error('use openFile().read() to stream this file')
+		return { ...file, data: Buffer.concat([...read()], file.rawLength) }
 	}
 
 	_getPageFrame(meta) {
@@ -2667,7 +2842,7 @@ class TapeStore {
 		const after = prefix + String(options.after || '')
 		for (let i = this._lowerBound(after); i < this.indexEntries.length; i++) {
 			const item = this.indexEntries[i]
-			if (item.path === MAINTENANCE_PATH && item.id === MAINTENANCE_ID) continue
+			if (hiddenRecord(item)) continue
 			if (prefix && !item.path.startsWith(prefix)) break
 			if (item.kind !== 'record' || item.path === after) continue
 			yield { ...item }
@@ -2675,10 +2850,21 @@ class TapeStore {
 	}
 
 	*scan(options = {}) {
+		for (const record of this._scanRecords(options)) {
+			if (record.id !== FILE_MANIFEST_ID || record.contentType !== FILE_MANIFEST_TYPE) yield record
+			else {
+				const file = this._fileView(record)
+				yield options.streamFiles ? file : this._collectFile(file)
+			}
+		}
+	}
+
+	*_scanRecords(options) {
 		this.assertOpen()
 		if (this.segments) {
 			for (const [index, part] of this.segments.entries()) {
-				for (const record of part.scan(options)) if (this._find(record.path)?.segment === index) yield record
+				if (part.indexEntries.every(hiddenRecord)) continue
+				for (const record of part._scanRecords(options)) if (this._find(record.path)?.segment === index) yield record
 			}
 			return
 		}
@@ -2690,7 +2876,7 @@ class TapeStore {
 			const key = record?.path ?? decodeFramePath(frame, headerBytes)
 			if (key <= after || (prefix && !key.startsWith(prefix))) continue
 			const meta = this._find(key)
-			if (key === MAINTENANCE_PATH && meta?.id === MAINTENANCE_ID) continue
+			if (hiddenRecord(meta)) continue
 			if (!meta || meta.kind !== 'record' || !this._matchesFrame(meta, item)) throw new Error('record metadata disagrees with tape index')
 			yield record ? this._readDirectoryRecord(record, meta) : this._decodeFrame(frame, meta, headerBytes)
 		}
@@ -2704,7 +2890,7 @@ class TapeStore {
 		const found = new Map()
 		for (let i = this._lowerBound(prefix + after); i < this.indexEntries.length; i++) {
 			const item = this.indexEntries[i]
-			if (item.path === MAINTENANCE_PATH && item.id === MAINTENANCE_ID) continue
+			if (hiddenRecord(item)) continue
 			if (!item.path.startsWith(prefix)) break
 			const rest = item.path.slice(prefix.length)
 			if (!rest) continue
@@ -2722,9 +2908,35 @@ class TapeStore {
 	readEntry(meta) { return this.get(meta.path) }
 
 	verify(options = {}) {
+		const chunks = new Map()
+		const report = this._verifyRecords(options, chunks)
+		const unreadableFiles = []
+		for (const { path: key, kind, id } of this.indexEntries) {
+			if (kind !== 'record' || id !== FILE_MANIFEST_ID) continue
+			try {
+				const manifest = this._fileManifest(this._getRecord(key))
+				if (!manifest) continue
+				for (const [index, hash] of manifest.digests.entries()) {
+					const name = fileChunkPath(manifest.id, index)
+					const expectedBytes = Math.min(manifest.chunkBytes, manifest.size - index * manifest.chunkBytes)
+					const chunk = chunks.get(name)
+					if (this._find(name)?.kind !== 'record' || chunk?.hash !== hash || chunk.bytes !== expectedBytes)
+						throw new Error('file chunk ' + index + ' is missing or damaged')
+				}
+			} catch (error) { unreadableFiles.push({ path: key, reason: error.message }) }
+		}
+		if (unreadableFiles.length) {
+			report.unreadable_files = unreadableFiles
+			report.unreadable_records = (report.unreadable_records ?? 0) + unreadableFiles.length
+			report.repairable = false
+		}
+		return report
+	}
+
+	_verifyRecords(options = {}, chunks) {
 		this.assertOpen()
 		if (this.segments) {
-			const segments = this.segments.map(part => part.verify(options))
+			const segments = this.segments.map(part => part._verifyRecords(options, chunks))
 			return { ...segments.reduce((total, part) => {
 				const { first_affected_sequence } = part
 				if (total.first_affected_row === undefined && first_affected_sequence !== undefined)
@@ -2736,6 +2948,10 @@ class TapeStore {
 				repairable: segments.every(part => part.repairable), segments }
 		}
 		const report = { present_rows: 0, damaged_rows: 0, damaged_cells: 0, repaired_groups: 0, unrecoverable_groups: 0, verified_records: 0, next_group: 0 }
+		const rememberChunk = record => {
+			if (chunks && record.kind === 'record' && isFileChunk(record))
+				chunks.set(record.path, { bytes: record.rawLength, hash: record.payloadSha256 ?? sha256(record.view) })
+		}
 		try {
 			this.groupCache?.clear()
 			this.blockCache.clear()
@@ -2750,6 +2966,7 @@ class TapeStore {
 				if (!meta || !this._matchesFrame(meta, item)) throw new Error('record frame disagrees with tape index')
 				const decoded = record ? this._checkDirectoryRecord(record, meta) : this._decodeFrame(frame, { ...meta, path: key.replace(/\/$/, '') }, headerBytes)
 				if (decoded.kind !== meta.kind) throw new Error('record kind disagrees with tape index')
+				rememberChunk(decoded)
 				if (decoded.kind === 'record') report.verified_records++
 				frames++
 			}
@@ -2765,7 +2982,7 @@ class TapeStore {
 			report.unreadable_records = 0
 			for (const { kind, path } of this.indexEntries) {
 				if (kind !== 'record') continue
-				try { this.get(path); report.verified_records++ }
+				try { rememberChunk(this._getRecord(path)); report.verified_records++ }
 				catch { report.unreadable_records++ }
 			}
 		}
@@ -2842,26 +3059,39 @@ class TapeStore {
 		const oldParts = this.segments || [this]
 		const rebuiltIndexes = oldParts.filter(part => part.rebuiltRecoveryIndex).length
 		const exact = audit.repairable && !rebuiltIndexes
-		const omitted = []
+		const omitted = [...(audit.unreadable_files ?? [])]
 		let records = 0
+		let storedRecords = 0
 		let check
 		try {
 			if (exact) {
 				this._writeRecoveredRows(stage, layout, options)
-				records = this.indexEntries.filter(entry => entry.kind === 'record').length
+				for (const entry of this.indexEntries) if (entry.kind === 'record') {
+					storedRecords++
+					if (!hiddenRecord(entry)) records++
+				}
 			} else {
 				const source = this
 				const directories = source.indexEntries.filter(entry => entry.kind === 'directory').map(entry => entry.path)
+				const skipped = new Set(omitted.map(entry => entry.path))
+				const retained = new Set()
+				for (const entry of source.indexEntries) {
+					if (entry.id !== FILE_MANIFEST_ID || entry.kind !== 'record' || skipped.has(entry.path)) continue
+					const manifest = source._fileManifest(source._getRecord(entry.path))
+					if (manifest) retained.add(manifest.id)
+				}
 				function* readableFiles() {
 					let examined = 0
 					for (const entry of source.indexEntries) {
-						if (entry.kind !== 'record') continue
+						if (entry.kind !== 'record' || skipped.has(entry.path) || isFileChunk(entry) &&
+							!retained.has(entry.path.slice(FILE_CHUNK_PREFIX.length).split('/')[0])) continue
 						let record
-						try { record = source.get(entry.path) }
+						try { record = source._getRecord(entry.path) }
 						catch (error) { omitted.push({ path: entry.path, reason: error.message }) }
 						if (++examined % 128 === 0) options.progress?.({ phase: 'recover-files', records: examined })
 						if (!record) continue
-						records++
+						storedRecords++
+						if (!hiddenRecord(entry)) records++
 						yield { ...record, value: record.data }
 					}
 				}
@@ -2873,7 +3103,7 @@ class TapeStore {
 			const verified = check.verify()
 			const newParts = check.segments || [check]
 			const liveRecords = check.indexEntries.filter(entry => entry.kind === 'record').length
-			if (check.rowLayout !== layout || !verified.repairable || verified.affected_rows || verified.geometry_issues || liveRecords !== records ||
+			if (check.rowLayout !== layout || !verified.repairable || verified.affected_rows || verified.geometry_issues || liveRecords !== storedRecords ||
 				exact && (oldParts.length !== newParts.length || newParts.some((part, i) => part.indexDigest !== oldParts[i].indexDigest))) {
 				throw new Error('recovery output failed verification')
 			}
@@ -3080,8 +3310,9 @@ class TapeStore {
 	add(record) {
 		this.assertOpen()
 		if (this.readOnly) throw new Error('tape was opened read-only')
+		if (this.writingFile) throw new Error('a streaming file write is in progress')
 		const virtualPath = safeVirtualPath(record && record.path)
-		if (virtualPath === MAINTENANCE_PATH) throw new Error('reserved maintenance path')
+		if (virtualPath === MAINTENANCE_PATH || isFileChunk(this._find(virtualPath))) throw new Error('reserved tape path')
 		if (!record || typeof record !== 'object') throw new Error('add expects {id, path, value, contentType}')
 		const sequence = this.pending.get(virtualPath)?.sequence ?? this.nextSequence + this.pending.size
 		this.pending.set(virtualPath, { ...record, path: virtualPath, kind: 'record', sequence })
@@ -3091,8 +3322,9 @@ class TapeStore {
 	delete(virtualPath, id) {
 		this.assertOpen()
 		if (this.readOnly) throw new Error('tape was opened read-only')
+		if (this.writingFile) throw new Error('a streaming file write is in progress')
 		const key = safeVirtualPath(virtualPath)
-		if (key === MAINTENANCE_PATH) throw new Error('reserved maintenance path')
+		if (key === MAINTENANCE_PATH || isFileChunk(this._find(key))) throw new Error('reserved tape path')
 		const sequence = this.pending.get(key)?.sequence ?? this.nextSequence + this.pending.size
 		this.pending.set(key, { kind: 'tombstone', id: String(id == null ? key : id), path: key, sequence })
 		return sequence
@@ -3134,35 +3366,125 @@ class TapeStore {
 	commit() {
 		this.assertOpen()
 		if (this.readOnly) throw new Error('tape was opened read-only')
+		if (this.writingFile) throw new Error('a streaming file write is in progress')
 		if (!this.pending.size) return { generation: Number(this.generation), changed: 0 }
-		const records = [...this.pending.values()].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0)
+		return this._withWriteLock(() => this._appendLocked([...this.pending.values()]))
+	}
+
+	_appendLocked(records, options = {}) {
+		const changed = records.length
+		records = this._retireFileChunks(records).sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0)
 		const temp = this.filePath + '.append-' + crypto.randomUUID() + '.tmp'
-		return this._withWriteLock(() => {
-			const start = this.openSize ?? 0
-			const segmentId = (Number(this.generation) + 1) & 0xffff
+		const start = this.openSize ?? 0
+		const segmentId = (Number(this.generation) + 1) & 0xffff
+		try {
+			const result = TapeStore._writeTape(temp, records, { ...this.options, ...options, deduplicateRecords: false, deltaRecords: false,
+				extraDirectories: [], segmentId, redundancy: this._redundant() }, this.rowLayout)
+			checkTapeSize(this.options, start + result.tape_bytes)
+			const input = fs.openSync(temp, 'r')
 			try {
-				const result = TapeStore._writeTape(temp, records, { ...this.options, deduplicateRecords: false, deltaRecords: false, extraDirectories: [], segmentId, redundancy: this._redundant() }, this.rowLayout)
-				checkTapeSize(this.options, start + result.tape_bytes)
-				const input = fs.openSync(temp, 'r')
-				try {
-					const buffer = Buffer.allocUnsafe(1024 * 1024)
-					for (let offset = 0; offset < result.tape_bytes;) {
-						const read = fs.readSync(input, buffer, 0, buffer.length, offset)
-						if (!read) throw new Error('staged tape is truncated')
-						writeAll(this.fd, buffer.subarray(0, read), start + offset)
-						offset += read
-					}
-					fs.fsyncSync(this.fd)
-				} catch (error) {
-					fs.ftruncateSync(this.fd, start)
-					fs.fsyncSync(this.fd)
-					this.openMtime = fs.fstatSync(this.fd).mtimeMs
-					throw error
-				} finally { fs.closeSync(input) }
-				this._attachSegment(start, result)
-				return { generation: Number(this.generation), changed: records.length, appended_bytes: result.tape_bytes, tape_bytes: this.openSize }
-			} finally { fs.rmSync(temp, { force: true }) }
-		})
+				const buffer = Buffer.allocUnsafe(1024 * 1024)
+				for (let offset = 0; offset < result.tape_bytes;) {
+					const read = fs.readSync(input, buffer, 0, buffer.length, offset)
+					if (!read) throw new Error('staged tape is truncated')
+					writeAll(this.fd, buffer.subarray(0, read), start + offset)
+					offset += read
+				}
+				fs.fsyncSync(this.fd)
+			} catch (error) {
+				fs.ftruncateSync(this.fd, start)
+				fs.fsyncSync(this.fd)
+				this.openMtime = fs.fstatSync(this.fd).mtimeMs
+				throw error
+			} finally { fs.closeSync(input) }
+			this._attachSegment(start, result)
+			return { generation: Number(this.generation), changed, appended_bytes: result.tape_bytes, tape_bytes: this.openSize }
+		} finally { fs.rmSync(temp, { force: true }) }
+	}
+
+	_retireFileChunks(records) {
+		const replaced = records.filter(record => this._find(record.path)?.id === FILE_MANIFEST_ID)
+		if (!replaced.length) return records
+		const retained = new Set(records.map(({ id, contentType, value }) => this._fileManifest({ id, contentType, data: value })?.id))
+		let sequence = records.reduce((next, record) => Math.max(next, record.sequence + 1), this.nextSequence)
+		for (const record of replaced) {
+			const prior = this._fileManifest(this._getRecord(record.path))
+			if (!prior || retained.has(prior.id)) continue
+			for (let index = 0; index < prior.digests.length; index++) {
+				const key = fileChunkPath(prior.id, index)
+				if (isFileChunk(this._find(key))) records.push({ path: key, id: FILE_CHUNK_ID, sequence: sequence++, kind: 'tombstone' })
+			}
+		}
+		return records
+	}
+
+	async writeFile(virtualPath, source, { size, chunkBytes = FILE_CHUNK_BYTES, contentType = 'application/octet-stream' } = {}) {
+		this.assertOpen()
+		if (this.readOnly || this.pending.size || this.writingFile) throw new Error('streaming writes need a writable tape with no pending writes')
+		const key = safeVirtualPath(virtualPath)
+		if (key === MAINTENANCE_PATH || isFileChunk(this._find(key))) throw new Error('reserved tape path')
+		if (!Number.isSafeInteger(chunkBytes) || chunkBytes < 1 || chunkBytes > FILE_CHUNK_BYTES ||
+			size !== undefined && (!Number.isSafeInteger(size) || size < 0)) throw new Error('invalid streaming file size')
+		if (Buffer.byteLength(key) > 65535 || typeof contentType !== 'string' || Buffer.byteLength(contentType) > 65535)
+			throw new Error('record metadata field is too long')
+		const release = acquireTapeLock(this.filePath)
+		this.writingFile = true
+		const start = this.openSize ?? 0
+		let started = false
+		let journal = false
+		try {
+			this._checkWriteSnapshot()
+			started = true
+			const id = crypto.randomUUID().replaceAll('-', '')
+			const digests = []
+			const hash = crypto.createHash('sha256')
+			const appendChunk = data => {
+				const chunk = fileChunkPath(id, digests.length)
+				if (this._find(chunk)) throw new Error('file chunk ID is already in use')
+				const sample = data.subarray(0, 32 * 1024)
+				const compressionMethod = compressRaw(sample, 1, 'deflate').stored.length < sample.length * 0.9 ? 'deflate' : 'none'
+				this._appendLocked([{ path: chunk, id: FILE_CHUNK_ID, sequence: this.nextSequence, value: data }],
+					{ compressionMethod, compressionLevel: 1, pagePacking: false, deduplicateBlocks: false })
+				hash.update(data)
+				digests.push(sha256(data))
+			}
+			let first
+			let bytes = 0
+			const readBytes = size === undefined ? chunkBytes : Math.max(1, Math.min(size, chunkBytes))
+			for await (const data of fileChunks(source, readBytes)) {
+				bytes += data.length
+				if (!Number.isSafeInteger(bytes) || size !== undefined && bytes > size) throw new Error('upload exceeds its declared size')
+				if (bytes === data.length) { first = data; continue }
+				if (first) {
+					beginFileWrite(this.filePath, this.fd, start)
+					journal = true
+					appendChunk(first)
+					first = null
+				}
+				appendChunk(data)
+			}
+			if (size !== undefined && bytes !== size) throw new Error('upload ended before its declared size')
+			const record = { path: key, sequence: this.nextSequence, contentType, value: first ?? Buffer.alloc(0) }
+			if (digests.length) {
+				record.id = FILE_MANIFEST_ID
+				record.contentType = FILE_MANIFEST_TYPE
+				record.value = Buffer.from(JSON.stringify({ id, size: bytes, chunkBytes, digests, sha256: hash.digest('hex'), contentType }))
+			}
+			const result = this._appendLocked([record])
+			if (journal) fs.unlinkSync(fileWriteJournal(this.filePath))
+			return { ...result, appended_bytes: this.openSize - start, raw_bytes: bytes, chunked: digests.length > 0 }
+		} catch (error) {
+			if (started && fs.fstatSync(this.fd).size !== start) {
+				fs.ftruncateSync(this.fd, start)
+				fs.fsyncSync(this.fd)
+				if (journal) fs.rmSync(fileWriteJournal(this.filePath), { force: true })
+				this._reload()
+			} else if (journal) fs.rmSync(fileWriteJournal(this.filePath), { force: true })
+			throw error
+		} finally {
+			this.writingFile = false
+			release()
+		}
 	}
 
 	_attachSegment(start, result) {
@@ -3178,7 +3500,13 @@ class TapeStore {
 		part.stats.rows = part.rows.length
 		part.rows.runs.push({ first: 0, last: part.rows.length - 1, offset: start })
 		part._loadIndex()
-		if (!start) { this._reload(); return }
+		if (!start) {
+			part.openSize = end
+			part.openMtime = fs.fstatSync(this.fd).mtimeMs
+			Object.assign(this, part)
+			this.index = { find: (_, key) => this._find(key) }
+			return
+		}
 		if (!this.segments) {
 			const first = Object.assign(new TapeStore(this.filePath, this.fd, this.options), this)
 			this.segments = [first]
@@ -3313,7 +3641,7 @@ class TapeStore {
 						throw error
 					}
 				}
-				const { data, ...record } = store.get(item.path)
+				const { data, ...record } = store._getRecord(item.path)
 				yield { ...record, value: data }
 				if (++count % 1000 === 0) options.progress?.({ phase: 'repack', records: count })
 			}
@@ -3330,7 +3658,7 @@ class TapeStore {
 			if (result.tape_bytes === oldBytes && parts.length - first === 1 && !repair.recovery_required && !applied && !options.force) return unchanged
 			const staged = TapeStore.open(temp, { readOnly: true, prefetchPages: false })
 			try {
-				const report = staged.verify()
+				const report = staged._verifyRecords()
 				if (!report.repairable || report.damaged_cells || report.missing_rows) throw new Error('maintenance candidate did not verify')
 			} finally { staged.close(false) }
 			this._checkWriteSnapshot()
@@ -3396,6 +3724,7 @@ class TapeStore {
 
 	close(commit = true) {
 		if (this.closed) return
+		if (this.writingFile) throw new Error('a streaming file write is in progress')
 		if (commit && !this.readOnly) this.commit()
 		fs.closeSync(this.fd)
 		this.closed = true
@@ -3412,15 +3741,26 @@ class TapeStore {
 			if (target !== destination && !target.startsWith(destination + path.sep)) throw new Error('unsafe extraction path')
 			fs.mkdirSync(target, { recursive: true })
 		}
-		for (const record of this.scan()) {
+		for (const record of this.scan({ streamFiles: true })) {
 			const virtualPath = safeVirtualPath(record.path)
 			const target = path.resolve(destination, ...virtualPath.split('/'))
 			if (target !== destination && !target.startsWith(destination + path.sep)) throw new Error('unsafe extraction path')
 			fs.mkdirSync(path.dirname(target), { recursive: true })
-			if (options.overwrite) fs.writeFileSync(target, record.data)
-			else fs.writeFileSync(target, record.data, { flag: 'wx' })
+			if (record.chunked) {
+				const output = options.overwrite ? target + '.extract-' + crypto.randomUUID() + '.tmp' : target
+				const fd = fs.openSync(output, 'wx')
+				let complete = false
+				try {
+					try { for (const bytes of record.read()) writeAll(fd, bytes, null) }
+					finally { fs.closeSync(fd) }
+					if (options.overwrite) fs.renameSync(output, target)
+					complete = true
+				} finally {
+					if (!complete) fs.rmSync(output, { force: true })
+				}
+			} else fs.writeFileSync(target, record.data, { flag: options.overwrite ? 'w' : 'wx' })
 			records++
-			rawBytes += record.data.length
+			rawBytes += record.rawLength
 		}
 		return { records, raw_bytes: rawBytes }
 	}

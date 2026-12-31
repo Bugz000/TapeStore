@@ -85,12 +85,18 @@ function queryOwners(index, start, end) {
 }
 
 function currentOwners(store, segment, entries) {
-	return [...entries].map(([entry, relation]) => {
+	const owners = new Map()
+	for (const [entry, relation] of entries) {
+		const path = store.filePartOwner(entry)
+		if (path === null) continue
 		const current = store._find(entry.path)
 		const state = !current || current.kind === 'tombstone' ? 'deleted'
 			: (current.segment ?? 0) === segment && current.frameOffset === entry.frameOffset ? 'current' : 'older'
-		return { path: entry.path, relation, state }
-	})
+		const prior = owners.get(path)
+		if (!prior || state === 'current' && prior.state !== 'current' || state === prior.state && ownerRank[relation] > ownerRank[prior.relation])
+			owners.set(path, { path, relation, state })
+	}
+	return [...owners.values()]
 }
 
 function sortOwners(owners) {
@@ -244,12 +250,12 @@ function inspectTape(store, { path, directory, after = '', page = 0, from, maxRo
 			if (entry?.kind === 'directory') add(entry)
 			for (const child of store.entries({ prefix: path, after })) {
 				if (files === FILES_PER_PAGE) { nextAfter = lastPath; break }
-				add(child)
+				for (const part of store.fileParts(child)) add(part)
 				lastPath = child.path.slice(path.length + 1)
 				files++
 			}
 		} else if (entry?.kind === 'record') {
-			add(entry)
+			for (const part of store.fileParts(entry)) add(part)
 			files = 1
 			sharedPage = entry.pageOffset !== undefined
 		}

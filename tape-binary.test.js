@@ -57,6 +57,70 @@ test('a large read leaves the block cache available while later records can stil
 	} finally { store.close(false) }
 })
 
+test('streamed files stay private until complete and support ranges, extraction, compaction and deletion', async () => {
+	const file = path.join(scratch, 'chunked.tape')
+	const target = path.join(scratch, 'chunked-extracted')
+	const store = TapeStore.create(file)
+	const input = payload.subarray(0, 412)
+	try {
+		async function* source() {
+			yield input.subarray(0, 252)
+			assert.equal(store.get('archive/package.zip'), null)
+			assert.deepEqual(store.list(), [])
+			yield input.subarray(252)
+		}
+		const result = await store.writeFile('archive/package.zip', source(), { size: input.length, chunkBytes: 100 })
+		assert.equal(result.chunked, true)
+		assert.equal(store.describe().records, 1)
+		assert.equal(store.list()[0].name, 'archive')
+		const entries = [...store.fileParts(store.stat('archive/package.zip'))]
+		assert.equal(entries.length, 6)
+		for (const entry of entries) assert.equal(store.filePartOwner(entry), 'archive/package.zip')
+		assert.equal(store.openFile('archive/package.zip').rawLength, input.length)
+		assert.deepEqual(Buffer.concat([...store.openFile('archive/package.zip').read(88, 221)]), input.subarray(88, 221))
+		assert.deepEqual(store.get('archive/package.zip').data, input)
+		assert.equal(store.verify().repairable, true)
+		store.maintain({ workspaceBytes: 256 * 1024 })
+		assert.deepEqual(store.get('archive/package.zip').data, input)
+		assert.deepEqual(store.extractToDirectory(target), { records: 1, raw_bytes: input.length })
+		assert.ok(fs.readFileSync(path.join(target, 'archive', 'package.zip')).equals(input))
+		store.delete('archive/package.zip')
+		store.commit()
+		assert.equal(store.openFile('archive/package.zip'), null)
+		assert.equal(store.indexEntries.filter(entry => entry.kind === 'record').length, 0)
+	} finally { store.close(false) }
+})
+
+test('a failed stream and an interrupted process both preserve the previous tape', async () => {
+	const { file, bytes } = fixture('failed-stream')
+	let store = TapeStore.open(file)
+	try {
+		async function* disconnected() {
+			yield Buffer.alloc(300, 19)
+			throw new Error('client disconnected')
+		}
+		await assert.rejects(store.writeFile('sample/data.bin', disconnected(), { chunkBytes: 100 }), /client disconnected/)
+		assert.ok(fs.readFileSync(file).equals(bytes))
+		checkRecord(store)
+	} finally { store.close(false) }
+	const child = spawnSync(process.execPath, ['-e', `
+		const { TapeStore } = require(process.argv[1]);
+		async function* interrupted() {
+			yield Buffer.alloc(300, 19);
+			process.exit(97);
+		}
+		TapeStore.open(process.argv[2]).writeFile('sample/data.bin', interrupted(), { chunkBytes: 100 });
+	`, path.join(__dirname, 'tape-store.js'), file], { timeout: 10000, encoding: 'utf8' })
+	assert.equal(child.status, 97, child.stderr)
+	assert.ok(fs.statSync(file).size > bytes.length)
+	store = TapeStore.open(file)
+	try {
+		assert.ok(fs.readFileSync(file).equals(bytes))
+		assert.equal(fs.existsSync(file + '.streaming-upload.tmp'), false)
+		checkRecord(store)
+	} finally { store.close(false) }
+})
+
 test('native recovery handles corrupted metadata, inserted bytes, and removed rows', () => {
 	const { file, bytes } = fixture('resync')
 	const damaged = Buffer.from(bytes)
