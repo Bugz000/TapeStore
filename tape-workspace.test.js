@@ -155,6 +155,45 @@ test('replaying committed multipart files does not append duplicate versions', a
 	assert.match((await upload([[key, replacement]], 500)).error, /tape changed/)
 })
 
+test('flushing file drafts accepts committed replays without dropping other staged writes', async context => {
+	const { db, file } = await workspace(context)
+	const key = 'files/example.bin'
+	const data = Buffer.from('first')
+	db.putFile(key, data)
+	const original = db.flush()
+	const sequence = db.store.stat(key).sequence
+	const snapshot = fs.readFileSync(file)
+
+	const reopened = TapeDB.open(file)
+	try {
+		reopened.putFile(key, Buffer.from(data))
+		const replay = reopened.flush()
+		assert.equal(replay.changed, 0)
+		assert.equal(replay.appended_bytes, 0)
+		assert.equal(replay.generation, original.generation)
+		assert.deepEqual(fs.readFileSync(file), snapshot)
+		assert.equal(reopened.pending.size, 0)
+		assert.equal(reopened.pendingBytes, 0)
+
+		reopened.putFile(key, data)
+		reopened.put('notes', 'one', { count: 1 })
+		reopened.putFile('files/new.bin', Buffer.alloc(0))
+		const mixed = reopened.flush()
+		assert.equal(mixed.changed, 2)
+		assert.equal(mixed.generation, original.generation + 1)
+		assert.equal(reopened.store.stat(key).sequence, sequence)
+		assert.deepEqual(reopened.get('notes', 'one').document, { count: 1 })
+		assert.deepEqual(reopened.getFile('files/new.bin').data, Buffer.alloc(0))
+
+		const replacement = Buffer.from('later')
+		reopened.putFile(key, replacement)
+		assert.equal(reopened.flush().changed, 1)
+		assert.deepEqual(reopened.getFile(key).data, replacement)
+	} finally {
+		reopened.close()
+	}
+})
+
 test('downloads and media support byte ranges, HEAD, and safe resume after file replacement', async context => {
 	const { call } = await workspace(context)
 	const file = '/api/file?path=audio.wav'

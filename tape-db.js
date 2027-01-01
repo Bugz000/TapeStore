@@ -274,7 +274,7 @@ class TapeDB {
 			else this.store.add({ path, value: entry.value, contentType: entry.contentType })
 		}
 		try {
-			const result = this.store.commit()
+			const result = this.store.commit({ skipIdenticalFiles: true })
 			this.discard()
 			return result
 		} catch (error) {

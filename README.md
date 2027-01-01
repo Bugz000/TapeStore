@@ -136,10 +136,13 @@ try {
 | `index(collection, field)` | Build an equality index for this process. Writes in the collection invalidate it, and the next indexed query rebuilds it. It does not persist across openings. |
 | `importJSONL`, `exportJSONL` | Stream line-delimited JSON. Exports have `{id, document}` per line. Import accepts that shape or a bare document and commits in batches. An error can leave earlier batches committed. |
 | `getFile`, `putFile`, `deleteFile`, `listFiles` | Read or stage archive files outside the document namespace. Exact reads see staged changes. Directory listings show the committed view. |
+| `storeFiles([{ path, data }])` | Commit a batch of file buffers immediately. Use `putFile` and `flush` to commit files together with staged documents. |
 | `info`, `verify`, `repair`, `compact` | Inspect and verify the tape, restore its recoverable data, or repair and compact it together. Flush or discard staged writes before repair or compaction. |
 | `maintenance`, `queueMaintenance` | Read applied and desired settings and workspace eligibility. Pass a settings object to queue changes, or `null` to cancel them. |
 
-Collection names are 1–64 letters, digits, dots, underscores, or hyphens, starting with a letter or digit. IDs support valid Unicode up to 512 UTF-8 bytes. Documents are capped at 8 MiB. Pending writes are capped at 64 MiB and 10,000 keys. Query pages are capped at 1,000 rows. Use batches for write-heavy workloads. Each flush adds a tape segment.
+Collection names are 1–64 letters, digits, dots, underscores, or hyphens, starting with a letter or digit. IDs support valid Unicode up to 512 UTF-8 bytes. Documents are capped at 8 MiB. Pending writes are capped at 64 MiB and 10,000 keys. Query pages are capped at 1,000 rows. Use batches for write-heavy workloads. A flush with changes adds one tape segment.
+
+Both `flush()` and `storeFiles()` skip a file whose path, content type, and bytes match the committed file. An exact file-only retry succeeds with zero changed records and zero appended bytes. A mixed flush still commits new or changed files and staged document operations together.
 
 TapeDB covers local keyed records, field queries, grouped statistics, staged updates, and import and export. It has no SQL parser, foreign keys, join planner, shared-server transactions, or native Parquet reader and writer. NDJSON is the interchange format for migrating tabular or document data. Flushing syncs the append, subject to the host filesystem. A process interruption during the final append copy can leave an incomplete segment.
 
