@@ -4,7 +4,8 @@ const $ = id => document.getElementById(id)
 const value = id => $(id).value.trim()
 const state = { mounted: false, readOnly: true, busy: false, view: 'documents', collection: 'notes', pages: [undefined],
 	fileAfter: undefined, stagedOffset: 0, library: '', libraryOffset: 0, file: null, sqliteOffset: 0, sqliteKey: null }
-const tapeMap = { hovered: null, trace: null, active: null, request: null, results: null, timer: null, maintenance: false }
+const tapeMap = { hovered: null, trace: null, active: null, request: null, results: null, timer: null, maintenance: false,
+	format: 'braille', columns: 128 }
 const inspectedByte = { line: null, column: null, marker: null, request: null, timer: null, next: null }
 const mapWindowRows = 192
 const mapLabels = { data: 'Data cell 1', 'data-alt': 'Data cell 2', 'data-third': 'Data cell 3', selected: 'Selected payload',
@@ -352,9 +353,45 @@ function clearFile() {
 
 function wholeTape(result) { return result && Number.isSafeInteger(result.from) && !result.path }
 
+function fitMapColumns(map, format) {
+	const hex = format === 'hex'
+	const baseSize = hex ? 8 : 7
+	const minSize = hex ? 7 : 5
+	const measure = element('span', (hex ? '00 ' : '⣿').repeat(16), 'map-measure')
+	measure.setAttribute('aria-hidden', 'true')
+	measure.style.fontSize = baseSize + 'px'
+	map.append(measure)
+	const cellWidth = measure.getBoundingClientRect().width / 16
+	measure.remove()
+	const available = map.clientWidth - 8
+	const columns = [128, 64, 32].find(count => cellWidth * count * minSize / baseSize <= available) ?? 16
+	const size = Math.min(baseSize, Math.max(minSize, Math.floor(10 * available * baseSize / (cellWidth * columns)) / 10))
+	map.style.setProperty('--map-font-size', size + 'px')
+	return columns
+}
+
+function resizeTapeMap() {
+	const map = $('map-rows')
+	const result = tapeMap.results
+	const whole = wholeTape(result)
+	const first = whole ? tapeScroll(result).first : 0
+	const format = value('map-format')
+	map.dataset.format = format
+	const selected = value('map-width')
+	const columns = selected === 'auto' ? fitMapColumns(map, format) : Number(selected)
+	if (selected !== 'auto') map.style.removeProperty('--map-font-size')
+	if (columns !== tapeMap.columns || format !== tapeMap.format) {
+		tapeMap.columns = columns
+		tapeMap.format = format
+		const scroll = whole ? tapeScroll(result) : null
+		renderTapeMap(whole ? first * scroll.step / scroll.scale : map.scrollTop)
+	}
+	if (whole) followWholeTapeScroll()
+}
+
 function tapeScroll(result, scrollTop = $('map-rows').scrollTop) {
 	const map = $('map-rows')
-	const step = (value('map-format') === 'hex' ? 9 : 8) * Math.ceil(128 / Number(value('map-width')))
+	const step = (tapeMap.format === 'hex' ? 9 : 8) * Math.ceil(128 / tapeMap.columns)
 	const natural = result.totalRows * step
 	const height = Math.min(natural, 8_000_000)
 	const viewport = Math.max(0, map.clientHeight - 4)
@@ -375,8 +412,8 @@ function renderTapeMap(scrollTop = $('map-rows').scrollTop) {
 	const result = tapeMap.results
 	if (!result) return
 	if (typeof scrollTop !== 'number') scrollTop = $('map-rows').scrollTop
-	const hex = value('map-format') === 'hex'
-	const width = Number(value('map-width'))
+	const hex = tapeMap.format === 'hex'
+	const width = tapeMap.columns
 	const whole = wholeTape(result)
 	const status = [result.summary || (result.path
 		? result.path + (result.directory ? '/ · ' + result.files + ' files' : result.decoded ? ' · decoded file bytes' : ' · stored rows')
@@ -560,7 +597,7 @@ function selectPointerByte(event) {
 $('map-rows').addEventListener('pointermove', selectPointerByte)
 $('map-rows').addEventListener('click', selectPointerByte)
 $('map-rows').addEventListener('keydown', event => {
-	const width = Number(value('map-width'))
+	const width = tapeMap.columns
 	const delta = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -width, ArrowDown: width }[event.key]
 	if (!delta) return
 	event.preventDefault()
@@ -934,6 +971,7 @@ async function reviewChanges(offset = 0) {
 }
 
 async function showView(view, refreshed = false) {
+	if (view !== state.view) $('workspace-main').scrollTop = 0
 	state.view = view
 	if (view !== 'files' && tapeMap.hovered) focusTapeMap(null)
 	for (const button of document.querySelectorAll('[data-view]')) {
@@ -1170,7 +1208,9 @@ on('plan-maintenance', () => showMaintenanceSettings(false))
 on('preview-refresh', showPreview)
 on('preview-width', showPreview, 'change')
 on('preview-format', showPreview, 'change')
-for (const id of ['map-width', 'map-format']) $(id).addEventListener('change', renderTapeMap)
+for (const id of ['map-width', 'map-format']) $(id).addEventListener('change', resizeTapeMap)
+resizeTapeMap()
+new ResizeObserver(resizeTapeMap).observe($('map-rows'))
 on('map-lens', () => showTapeMap(), 'change')
 $('map-reset').addEventListener('click', () => {
 	tapeMap.trace = tapeMap.hovered = null

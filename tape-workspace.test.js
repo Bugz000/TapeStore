@@ -15,6 +15,33 @@ const { makeServer } = require('./tape-web')
 const baseDir = path.resolve(__dirname, 'bench')
 fs.mkdirSync(baseDir, { recursive: true })
 
+test('the tape map fits the pane and preserves its physical row when changing formats or columns', () => {
+	const app = fs.readFileSync(path.join(__dirname, 'web', 'app.js'), 'utf8')
+	const map = { dataset: {}, style: { setProperty() {}, removeProperty() {} }, clientWidth: 350,
+		clientHeight: 400, scrollTop: 1600, append() {} }
+	const tapeMap = { format: 'braille', columns: 128, results: { from: 0, totalRows: 10000 } }
+	const settings = { 'map-format': 'braille', 'map-width': 'auto' }
+	const context = {
+		$: () => map, tapeMap, value: id => settings[id],
+		element: (_, text) => ({ style: {}, setAttribute() {}, remove() {}, getBoundingClientRect: () => ({ width: text.length * 3.9 }) }),
+		renderTapeMap: scrollTop => { map.scrollTop = scrollTop },
+		followWholeTapeScroll() {}
+	}
+	const resize = vm.runInNewContext(app.slice(app.indexOf('function wholeTape'), app.indexOf('function positionTapeWindow')) + '\nresizeTapeMap', context)
+	resize()
+	assert.equal(tapeMap.columns, 64)
+	assert.equal(map.scrollTop, 200 * 8 * 2)
+	map.clientWidth = 490
+	settings['map-format'] = 'hex'
+	resize()
+	assert.equal(tapeMap.columns, 32)
+	assert.equal(map.scrollTop, 200 * 9 * 4)
+	settings['map-width'] = '128'
+	resize()
+	assert.equal(tapeMap.columns, 128)
+	assert.equal(map.scrollTop, 200 * 9)
+})
+
 async function workspace(context, options = {}, serverOptions) {
 	const directory = fs.mkdtempSync(path.join(baseDir, 'workspace-test-'))
 	const file = path.join(directory, 'main.tape')

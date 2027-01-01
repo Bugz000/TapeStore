@@ -18,10 +18,12 @@ Press Ctrl+C in the server terminal to close the Web UI. A maintenance operation
 
 - **Tables** lets you find, save, merge, and delete JSON records or transfer them as NDJSON. Use **Batch edits** to review a set of changes before committing.
 - **Files** lets you upload folders, browse or search their contents, preview files, download, move, and delete them. Open a supported SQLite file to work with its tables and rows.
-- **Tape map** stays open beside every workspace view. Hover over a file or folder to isolate its stored rows. Opening a folder clears the selection. **Whole tape** returns to the first physical row. Scroll through the full tape while the viewer loads the nearby rows. Hover over a glyph or hex byte to see its owners. Choose **File bytes** to see the exact contents of one file in a shared compressed page.
+- **Tape map** stays open beside every workspace view. Hover over a file or folder to isolate its stored rows. Opening a folder clears the selection. **Whole tape** returns to the first physical row. Scroll through the full tape while the viewer loads the nearby rows. Hover over a glyph or hex byte to see its owners. Choose **File bytes** to see the exact contents of one file in a shared compressed page. **Auto** fits the Braille or hex columns to the pane. You can also choose a fixed width.
 - **Maintenance** verifies, repairs, and compacts a tape. **Compact** repairs damage and upgrades older tapes automatically. Legacy Braille tapes become binary at the same path, with a backup kept beside the tape. **Update to binary** is available when you want a separate copy.
 
-The **Tape status** strip stays visible across workspace views. It shows the running maintenance operation, its current phase, and the last reported progress. Open another tab or reload to follow the same operation. You can also see when an operation finishes or fails. TapeStore shows an unknown state when it sees a lock it cannot attribute to a worker.
+The Web UI fills the window. On a wide screen the record editor sits beside the table, and the file preview sits beside the file list. The navigation, active view, and tape map scroll independently. On small screens the tape map docks below the workspace.
+
+The **Tape status** strip stays visible across desktop workspace views. It shows the running maintenance operation, its current phase, and the last reported progress. Open another tab or reload to follow the same operation. You can also see when an operation finishes or fails. TapeStore shows an unknown state when it sees a lock it cannot attribute to a worker.
 
 Tapes created with the deployed V9 release will remain readable in future TapeStore releases. Open them as usual and run **Compact tape** when a storage upgrade is available.
 
