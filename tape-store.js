@@ -3373,12 +3373,18 @@ class TapeStore {
 		return this._withWriteLock(() => this._appendLocked([...this.pending.values()]))
 	}
 
-	_appendLocked(records, options = {}) {
+	_appendLocked(records) {
 		const changed = records.length
-		records = this._retireFileChunks(records).sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0)
-		const temp = this.filePath + '.append-' + crypto.randomUUID() + '.tmp'
 		const start = this.openSize ?? 0
-		const segmentId = (Number(this.generation) + 1) & 0xffff
+		const part = this._appendSegment(this._retireFileChunks(records), start, this.generation)
+		this._publishSegments([part])
+		return { generation: Number(this.generation), changed, appended_bytes: part.end - start, tape_bytes: this.openSize }
+	}
+
+	_appendSegment(records, start, generation, options) {
+		records.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0)
+		const temp = this.filePath + '.append-' + crypto.randomUUID() + '.tmp'
+		const segmentId = (Number(generation) + 1) & 0xffff
 		try {
 			const result = TapeStore._writeTape(temp, records, { ...this.options, ...options, deduplicateRecords: false, deltaRecords: false,
 				extraDirectories: [], segmentId, redundancy: this._redundant() }, this.rowLayout)
@@ -3393,14 +3399,13 @@ class TapeStore {
 					offset += read
 				}
 				fs.fsyncSync(this.fd)
+				return this._readAppendedSegment(start, start + result.tape_bytes)
 			} catch (error) {
 				fs.ftruncateSync(this.fd, start)
 				fs.fsyncSync(this.fd)
 				this.openMtime = fs.fstatSync(this.fd).mtimeMs
 				throw error
 			} finally { fs.closeSync(input) }
-			this._attachSegment(start, result)
-			return { generation: Number(this.generation), changed, appended_bytes: result.tape_bytes, tape_bytes: this.openSize }
 		} finally { fs.rmSync(temp, { force: true }) }
 	}
 
@@ -3434,18 +3439,26 @@ class TapeStore {
 		const start = this.openSize ?? 0
 		let started = false
 		let journal = false
+		let publishing = false
 		try {
 			this._checkWriteSnapshot()
 			started = true
 			const id = crypto.randomUUID().replaceAll('-', '')
 			const digests = []
 			const hash = crypto.createHash('sha256')
+			const parts = []
+			const nextSequence = () => parts.at(-1)?.nextSequence ?? this.nextSequence
+			// The staged file is invisible until its manifest and chunk indexes publish together.
+			const append = (records, options) => {
+				const previous = parts.at(-1)
+				parts.push(this._appendSegment(records, previous?.end ?? start, previous?.generation ?? this.generation, options))
+			}
 			const appendChunk = data => {
 				const chunk = fileChunkPath(id, digests.length)
 				if (this._find(chunk)) throw new Error('file chunk ID is already in use')
 				const sample = data.subarray(0, 32 * 1024)
 				const compressionMethod = compressRaw(sample, 1, 'deflate').stored.length < sample.length * 0.9 ? 'deflate' : 'none'
-				this._appendLocked([{ path: chunk, id: FILE_CHUNK_ID, sequence: this.nextSequence, value: data }],
+				append([{ path: chunk, id: FILE_CHUNK_ID, sequence: nextSequence(), value: data }],
 					{ compressionMethod, compressionLevel: 1, pagePacking: false, deduplicateBlocks: false })
 				hash.update(data)
 				digests.push(sha256(data))
@@ -3466,21 +3479,25 @@ class TapeStore {
 				appendChunk(data)
 			}
 			if (size !== undefined && bytes !== size) throw new Error('upload ended before its declared size')
-			const record = { path: key, sequence: this.nextSequence, contentType, value: first ?? Buffer.alloc(0) }
+			const record = { path: key, sequence: nextSequence(), contentType, value: first ?? Buffer.alloc(0) }
 			if (digests.length) {
 				record.id = FILE_MANIFEST_ID
 				record.contentType = FILE_MANIFEST_TYPE
 				record.value = Buffer.from(JSON.stringify({ id, size: bytes, chunkBytes, digests, sha256: hash.digest('hex'), contentType }))
 			}
-			const result = this._appendLocked([record])
+			append(this._retireFileChunks([record]))
+			publishing = true
+			this._publishSegments(parts)
 			if (journal) fs.unlinkSync(fileWriteJournal(this.filePath))
-			return { ...result, appended_bytes: this.openSize - start, raw_bytes: bytes, chunked: digests.length > 0 }
+			return { generation: Number(this.generation), changed: 1, appended_bytes: this.openSize - start,
+				tape_bytes: this.openSize, raw_bytes: bytes, chunked: digests.length > 0 }
 		} catch (error) {
 			if (started && fs.fstatSync(this.fd).size !== start) {
 				fs.ftruncateSync(this.fd, start)
 				fs.fsyncSync(this.fd)
 				if (journal) fs.rmSync(fileWriteJournal(this.filePath), { force: true })
-				this._reload()
+				if (publishing) this._reload()
+				else this.openMtime = fs.fstatSync(this.fd).mtimeMs
 			} else if (journal) fs.rmSync(fileWriteJournal(this.filePath), { force: true })
 			throw error
 		} finally {
@@ -3489,8 +3506,7 @@ class TapeStore {
 		}
 	}
 
-	_attachSegment(start, result) {
-		const end = start + result.tape_bytes
+	_readAppendedSegment(start, end) {
 		const part = new TapeStore(this.filePath, this.fd, this.options)
 		part.rowLayout = this.rowLayout
 		const row = Buffer.allocUnsafe(this.rowLayout.bytes)
@@ -3502,34 +3518,44 @@ class TapeStore {
 		part.stats.rows = part.rows.length
 		part.rows.runs.push({ first: 0, last: part.rows.length - 1, offset: start })
 		part._loadIndex()
-		if (!start) {
-			part.openSize = end
+		return part
+	}
+
+	_publishSegments(parts) {
+		const last = parts.at(-1)
+		if (last.start === 0 && parts.length === 1) {
+			const part = last
+			part.openSize = part.end
 			part.openMtime = fs.fstatSync(this.fd).mtimeMs
 			Object.assign(this, part)
 			this.index = { find: (_, key) => this._find(key) }
 			return
 		}
 		if (!this.segments) {
-			const first = Object.assign(new TapeStore(this.filePath, this.fd, this.options), this)
-			this.segments = [first]
+			this.segments = this.info ? [Object.assign(new TapeStore(this.filePath, this.fd, this.options), this)] : []
 			this._setIndex(this.indexEntries.map(item => ({ ...item, segment: 0 })))
 		}
-		const segment = this.segments.length
-		this.segments.push(part)
+		const updates = new Map()
+		for (const part of parts) {
+			const segment = this.segments.length
+			this.segments.push(part)
+			for (const item of part.indexEntries) updates.set(item.path, { ...item, segment })
+			this.nextSequence = Math.max(this.nextSequence, part.nextSequence)
+		}
+		const ordered = [...updates.values()]
+		if (parts.length > 1) ordered.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0)
 		const merged = []
 		let previous = 0
-		for (const item of part.indexEntries) {
+		for (const item of ordered) {
 			while (previous < this.indexEntries.length && this.indexEntries[previous].path < item.path) merged.push(this.indexEntries[previous++])
 			if (this.indexEntries[previous]?.path === item.path) previous++
-			const indexed = { ...item, segment }
-			this.records.set(item.path, indexed)
-			merged.push(indexed)
+			this.records.set(item.path, item)
+			merged.push(item)
 		}
 		while (previous < this.indexEntries.length) merged.push(this.indexEntries[previous++])
 		this.indexEntries = merged
-		this.nextSequence = Math.max(this.nextSequence, part.nextSequence)
-		this.generation = part.generation
-		this.openSize = end
+		this.generation = last.generation
+		this.openSize = last.end
 		this.openMtime = fs.fstatSync(this.fd).mtimeMs
 		this.pending.clear()
 	}

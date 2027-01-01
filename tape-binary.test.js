@@ -62,15 +62,18 @@ test('streamed files stay private until complete and support ranges, extraction,
 	const target = path.join(scratch, 'chunked-extracted')
 	const store = TapeStore.create(file)
 	const input = payload.subarray(0, 412)
+	const previousIndex = store.indexEntries
 	try {
 		async function* source() {
 			yield input.subarray(0, 252)
+			assert.strictEqual(store.indexEntries, previousIndex)
 			assert.equal(store.get('archive/package.zip'), null)
 			assert.deepEqual(store.list(), [])
 			yield input.subarray(252)
 		}
 		const result = await store.writeFile('archive/package.zip', source(), { size: input.length, chunkBytes: 100 })
 		assert.equal(result.chunked, true)
+		assert.notStrictEqual(store.indexEntries, previousIndex)
 		assert.equal(store.describe().records, 1)
 		assert.equal(store.list()[0].name, 'archive')
 		const entries = [...store.fileParts(store.stat('archive/package.zip'))]
@@ -91,15 +94,51 @@ test('streamed files stay private until complete and support ranges, extraction,
 	} finally { store.close(false) }
 })
 
+test('replacing a streamed file publishes one index after all chunks are written', async () => {
+	const { file } = fixture('stream-index')
+	const store = TapeStore.open(file)
+	try {
+		const target = 'package.zip'
+		const original = payload.subarray(0, 320)
+		const replacement = payload.subarray(320, 840)
+		await store.writeFile(target, [original], { chunkBytes: 100 })
+		const index = store.indexEntries
+		const size = store.openSize
+		const revision = store.generation
+		const parts = [...store.fileParts(store.stat(target))].slice(1)
+		async function* uploading() {
+			yield replacement.subarray(0, 300)
+			assert.ok(fs.statSync(file).size > size)
+			assert.strictEqual(store.indexEntries, index)
+			assert.equal(store.openSize, size)
+			assert.equal(store.generation, revision)
+			assert.deepEqual(store.get(target).data, original)
+			yield replacement.subarray(300)
+		}
+		const result = await store.writeFile(target, uploading(), { chunkBytes: 100 })
+		assert.equal(result.changed, 1)
+		assert.equal(result.appended_bytes, store.openSize - size)
+		assert.notStrictEqual(store.indexEntries, index)
+		assert.ok(parts.every(part => store._find(part.path).kind === 'tombstone'))
+		assert.deepEqual(store.get(target).data, replacement)
+		checkRecord(store)
+	} finally { store.close(false) }
+	const reopened = TapeStore.open(file, { readOnly: true })
+	try { assert.deepEqual(reopened.get('package.zip').data, payload.subarray(320, 840)) }
+	finally { reopened.close(false) }
+})
+
 test('a failed stream and an interrupted process both preserve the previous tape', async () => {
 	const { file, bytes } = fixture('failed-stream')
 	let store = TapeStore.open(file)
 	try {
+		const index = store.indexEntries
 		async function* disconnected() {
 			yield Buffer.alloc(300, 19)
 			throw new Error('client disconnected')
 		}
 		await assert.rejects(store.writeFile('sample/data.bin', disconnected(), { chunkBytes: 100 }), /client disconnected/)
+		assert.strictEqual(store.indexEntries, index)
 		assert.ok(fs.readFileSync(file).equals(bytes))
 		checkRecord(store)
 	} finally { store.close(false) }
