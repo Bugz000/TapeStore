@@ -4,7 +4,7 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const path = require('node:path')
 const { once } = require('node:events')
-const { fork, spawn } = require('node:child_process')
+const { fork, spawn, spawnSync } = require('node:child_process')
 const net = require('node:net')
 const test = require('node:test')
 const vm = require('node:vm')
@@ -15,12 +15,12 @@ const { makeServer } = require('./tape-web')
 const baseDir = path.resolve(__dirname, 'bench')
 fs.mkdirSync(baseDir, { recursive: true })
 
-async function workspace(context, options = {}) {
+async function workspace(context, options = {}, serverOptions) {
 	const directory = fs.mkdtempSync(path.join(baseDir, 'workspace-test-'))
 	const file = path.join(directory, 'main.tape')
 	TapeDB.open(file, { create: true }).close()
 	const current = TapeDB.open(file, options)
-	const server = makeServer(current).listen(0, '127.0.0.1')
+	const server = makeServer(current, serverOptions).listen(0, '127.0.0.1')
 	await once(server, 'listening')
 	const origin = `http://127.0.0.1:${server.address().port}`
 	context.after(async () => {
@@ -568,6 +568,108 @@ test('live repair and compaction report the real parity bytes, replacement offse
 	await call('/api/put?collection=notes&id=pending', { method: 'POST', json: { document: { value: true } } })
 	await call('/api/maintenance/live', { method: 'POST', json: { operation: 'compact' }, status: 409 })
 	assert.equal(decode((await live('verify')).result).at(-1).result.repairable, true)
+})
+
+test('maintenance status remains visible to other clients and the UI agrees with it after the initiator disconnects', async context => {
+	const started = Promise.withResolvers()
+	const complete = Promise.withResolvers()
+	const { call, origin } = await workspace(context, {}, {
+		async maintenanceRunner({ operation }, publish) {
+			if (operation === 'repair') throw new Error('The repair worker failed.')
+			publish({ type: 'progress', phase: 'verify-parity', segment: 2, total_segments: 4, groups: 17, total_groups: 80 })
+			started.resolve()
+			return complete.promise
+		}
+	})
+	const status = async () => (await call('/api/maintenance/status')).result
+	const script = fs.readFileSync(path.join(__dirname, 'web', 'maintenance.js'), 'utf8')
+	const app = fs.readFileSync(path.join(__dirname, 'web', 'app.js'), 'utf8')
+	const nodes = new Map()
+	const node = id => {
+		if (!nodes.has(id)) nodes.set(id, { dataset: {}, removeAttribute(name) { delete this[name] } })
+		return nodes.get(id)
+	}
+	const browser = vm.runInNewContext(script + '\n' + app.slice(app.indexOf('let maintenanceNeedsRefresh'), app.indexOf('async function pollTapeStatus')) +
+		'\n({ describeTapeMaintenance, acceptTapeStatus, renderTapeStatus })', { $: node, fileSize: String, state: {}, tapeMap: {} })
+	const describe = browser.describeTapeMaintenance
+	const idle = await status()
+	assert.equal(idle.state, 'idle')
+	assert.equal(describe(idle, String).label, 'Tape idle')
+	assert.match((await call('/')).result, /id="tape-status-progress"/)
+	const controller = new AbortController()
+	try {
+		const response = await fetch(origin + '/api/maintenance/live', { method: 'POST', signal: controller.signal,
+			headers: { 'X-TapeStore-Request': 'local', 'Content-Type': 'application/json' }, body: '{"operation":"compact"}' })
+		assert.equal(response.status, 200)
+		await started.promise
+		const running = await status()
+		assert.equal(running.state, 'running')
+		assert.equal(running.active.operation, 'compact')
+		assert.equal(running.active.mount_id, idle.mount_id)
+		assert.equal(running.active.tape, 'main.tape')
+		assert.ok(running.active.updated_at >= running.active.started_at)
+		assert.deepEqual(running.active.progress, { unit: 'groups', completed: 17, total: 80 })
+		assert.deepEqual((await call('/api/info')).result.maintenance.active, running.active)
+		const shown = describe(running, String)
+		assert.equal(shown.state, running.state)
+		assert.equal(shown.label, 'Compaction running')
+		assert.match(shown.detail, /Segment 2 of 4 · 17 \/ 80 groups/)
+		assert.equal(describe(null, String).label, 'Tape status unavailable')
+		browser.acceptTapeStatus(running)
+		browser.acceptTapeStatus(idle)
+		assert.equal(node('tape-status').dataset.state, 'running')
+		assert.equal(node('tape-status-progress').value, 17)
+		assert.equal(node('tape-status-progress').max, 80)
+		browser.renderTapeStatus(null)
+		assert.equal(node('tape-status-progress').hidden, true)
+		await call('/api/collections', { status: 409 })
+		await call('/api/compact', { method: 'POST', status: 409 })
+		controller.abort()
+		assert.equal((await status()).active.id, running.active.id)
+		complete.resolve({ verified: true, reclaimed_bytes: 256 })
+		let done = await status()
+		for (let i = 0; done.state === 'running' && i < 25; i++) done = await status()
+		assert.equal(done.state, 'completed')
+		assert.equal(done.active, null)
+		assert.equal(done.last.id, running.active.id)
+		assert.equal(done.last.result.reclaimed_bytes, 256)
+		assert.equal(describe(done, String).label, 'Compaction completed')
+		browser.acceptTapeStatus(done)
+		assert.equal(node('tape-status-label').textContent, 'Compaction completed')
+		assert.equal(node('tape-status-progress').hidden, true)
+		await call('/api/collections')
+		await call('/api/repair', { method: 'POST', status: 500 })
+		const failed = await status()
+		assert.equal(failed.state, 'failed')
+		assert.equal(failed.active, null)
+		assert.equal(failed.last.error, 'The repair worker failed.')
+		assert.equal(describe(failed, String).label, 'Repair failed')
+	} finally { controller.abort(); complete.resolve({ verified: true }) }
+})
+
+test('a new server reports an abandoned writer lock as unknown and carries no active job from the old runtime', async context => {
+	const { call, file } = await workspace(context)
+	const first = (await call('/api/maintenance/status')).result
+	fs.writeFileSync(file + '.lock', String(process.pid))
+	const external = (await call('/api/maintenance/status')).result
+	assert.deepEqual(external.lock, { state: 'live', pid: process.pid })
+	assert.equal(external.state, 'unknown')
+	assert.equal(external.active, null)
+	const child = spawnSync(process.execPath, ['-p', 'process.pid'], { encoding: 'utf8', timeout: 5000 })
+	assert.equal(child.status, 0, child.stderr)
+	const pid = Number(child.stdout.trim())
+	fs.writeFileSync(file + '.lock', String(pid))
+	const server = makeServer(TapeDB.open(file)).listen(0, '127.0.0.1')
+	await once(server, 'listening')
+	try {
+		const restarted = await (await fetch(`http://127.0.0.1:${server.address().port}/api/maintenance/status`)).json()
+		assert.notEqual(restarted.server_id, first.server_id)
+		assert.deepEqual(restarted.lock, { state: 'stale', pid })
+		assert.equal(restarted.state, 'unknown')
+		assert.equal(restarted.active, null)
+		assert.equal(restarted.last, null)
+		assert.equal(fs.readFileSync(file + '.lock', 'utf8'), String(pid))
+	} finally { await new Promise(resolve => server.close(resolve)) }
 })
 
 test('live verification refreshes the damaged tape map and upgrade opens a verified binary copy', async context => {

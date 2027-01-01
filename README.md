@@ -21,6 +21,8 @@ Press Ctrl+C in the server terminal to close the Web UI. A maintenance operation
 - **Tape map** stays open beside every workspace view. Hover over a file or folder to isolate its stored rows. Opening a folder clears the selection. **Whole tape** returns to the first physical row. Scroll through the full tape while the viewer loads the nearby rows. Hover over a glyph or hex byte to see its owners. Choose **File bytes** to see the exact contents of one file in a shared compressed page.
 - **Maintenance** verifies, repairs, and compacts a tape. **Compact** repairs damage and upgrades older tapes automatically. Legacy Braille tapes become binary at the same path, with a backup kept beside the tape. **Update to binary** is available when you want a separate copy.
 
+The **Tape status** strip stays visible across workspace views. It shows the running maintenance operation, its current phase, and the last reported progress. Open another tab or reload to follow the same operation. You can also see when an operation finishes or fails. TapeStore shows an unknown state when it sees a lock it cannot attribute to a worker.
+
 Tapes created with the deployed V9 release will remain readable in future TapeStore releases. Open them as usual and run **Compact tape** when a storage upgrade is available.
 
 ### How it performed on 2,000 real files
@@ -184,6 +186,7 @@ The server listens on loopback for one local user. Write requests under `/api/` 
 | `POST /api/get-many`, `/api/find`, `/api/aggregate`, `/api/index` | Query `collection`. Bodies use `ids`, the find/aggregate options, or `field`. |
 | `POST /api/flush`, `/api/discard`, `/api/verify`, `/api/repair` | No body. Verification reads committed data. |
 | `POST /api/maintenance/live` | Streams NDJSON progress and a final result for `{ "operation": "verify" }`, `"repair"`, `"compact"`, or `"recover"`. Compaction accepts `workspaceBytes`. Recovery takes a new `destination` path within the library and opens the verified copy. |
+| `GET /api/maintenance/status` | Query the server's current `state`, `active` operation, and latest terminal `last` result. It remains available during maintenance. `GET /api/info` includes the same status under `maintenance`. |
 | `GET /api/staged`, `POST /api/unstage` | Review staged work or remove one staged key. |
 | `GET /api/maintenance` | Applied settings, desired settings, and a suffix plan. `plan.format_upgrade` describes a pending upgrade and estimates candidate bytes. Optional query parameter `workspace` is in bytes. |
 | `POST /api/maintenance-settings`, `/api/compact` | Queue a settings object or cancel with JSON `null`. Compact takes optional `{ "workspaceBytes": 67108864 }`. If it upgrades the tape, both compaction endpoints return `format_upgrade` and the `previous` backup path. |
@@ -286,6 +289,10 @@ The default workspace is 64 MiB, with an 8 MiB source suffix limit. The Web UI s
 Repairing a deleted row can shift the entire remaining archive. Repair and Compact automatically handle that case by writing and verifying a replacement, keeping the old tape as a backup, and replacing the active path. If damage exceeds parity, the candidate contains the independently verified files and the operation reports any losses. Structural repair needs temporary disk space for the candidate. Ordinary compaction continues to use the bounded in-place suffix transaction.
 
 The live view receives events from a maintenance worker while the production engine writes and verifies the tape. It shows actual parity inputs, reconstructed cells, and compaction writes as they happen. The result reports which files were restored or lost.
+
+The JSON and live maintenance routes share the same worker lifecycle. `GET /api/maintenance/status` reports `idle`, `running`, `completed`, `failed`, or `unknown`. `server_id` identifies the server runtime, `mount_id` identifies the attached tape session, and `sequence` orders observations. `active` includes the operation ID, tape path, current phase, start and last-update timestamps in Unix milliseconds, and a progress counter when available. Counters identify their unit and have `total: null` when the engine cannot report a total. Counts apply to the reported phase or segment. The API retains the latest result or error for the current mount until the server restarts. Use the original maintenance response for detailed repair and omission lists.
+
+Closing a tab leaves a server maintenance job running. A fresh server runtime starts with a new `server_id`. If a tape lock is present without a registered job, the status is `unknown` and `lock.state` reports `live`, `stale`, or `unknown` based on the lock owner. A live lock only establishes that the recorded process exists. Checking status leaves the lock in place. Verification run outside the Web server does not publish progress to the Web UI.
 
 Queued settings are tape records. The Web UI controls codec, level, page record limit, structural encodings, deduplication and parity. The Balanced preset uses Brotli quality 6. Previously saved maintenance settings remain authoritative until a new setting is queued. A partial suffix pass keeps whole-tape settings pending. A pass that would expand the selected region or exceed the workspace reports deferral. `node --test tape-maintenance.test.js` exercises actual process exits, journal corruption, tail reclamation, settings and legacy migration.
 

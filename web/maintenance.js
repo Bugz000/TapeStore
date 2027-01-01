@@ -1,36 +1,87 @@
 'use strict'
 
+const maintenancePhaseLabels = {
+	starting: 'Starting the maintenance worker',
+	opening: 'Opening the tape',
+	'row-scan': 'Scanning tape rows',
+	'index-load': 'Loading tape indexes',
+	'verify-parity': 'Checking data and parity',
+	'verify-cells': 'Checking data and CRCs',
+	repair: 'Checking slots for repair',
+	'repair-group': 'Reconstructing damaged cells',
+	'repair-durable': 'Repaired slots synced to disk',
+	plan: 'Planning the replacement region',
+	repack: 'Packing the surviving records',
+	parity: 'Writing parity for the candidate',
+	rows: 'Writing candidate rows',
+	reserve: 'Allocating journal space',
+	stage: 'Writing the redo journal',
+	verified: 'Redo journal verified',
+	seal: 'Writing the transaction seal',
+	'seal-durable': 'Transaction seal synced to disk',
+	relocate: 'Copying decoded journal bytes into place',
+	'destination-verified': 'Replacement bytes verified on disk',
+	truncate: 'Removing the unused tail and journal',
+	'commit-durable': 'New tape length synced to disk',
+	'format-upgrade': 'Converting the tape to binary',
+	'format-upgrade-ready': 'Binary candidate verified',
+	'format-upgrade-installed': 'Binary tape installed and backup kept',
+	'recover-rows': 'Rebuilding the stored rows',
+	'recover-files': 'Copying individually verified files',
+	'recover-verifying': 'Verifying the recovered tape',
+	'recovery-installed': 'Repaired tape installed',
+	reopening: 'Reopening the tape workspace'
+}
+
+const maintenanceNames = { compact: 'Compaction', verify: 'Verification', repair: 'Repair', recover: 'Binary recovery' }
+
+function maintenanceDuration(milliseconds) {
+	const seconds = Math.max(0, Math.floor(milliseconds / 1000))
+	const minutes = Math.floor(seconds / 60)
+	return minutes ? `${minutes}m ${seconds % 60}s` : `${seconds}s`
+}
+
+function describeTapeMaintenance(snapshot, fileSize) {
+	if (!snapshot) return { state: 'unknown', label: 'Tape status unavailable', detail: 'Waiting for a response from the TapeStore server.' }
+	const { active, last, lock, state, observed_at: now } = snapshot
+	if (state === 'running' && active) {
+		const name = maintenanceNames[active.operation] ?? 'Maintenance'
+		const phase = active.phase === 'index-load' && active.stage === 'complete' ? 'Tape index loaded' : maintenancePhaseLabels[active.phase] ?? active.phase
+		const details = [active.tape, phase]
+		if (active.segment) details.push(`Segment ${active.segment}${active.total_segments ? ` of ${active.total_segments}` : ''}`)
+		const progress = active.progress
+		if (progress) {
+			const format = progress.unit === 'bytes' ? fileSize : value => value.toLocaleString()
+			const total = progress.total > 0
+			details.push(`${format(progress.completed)}${total ? ` / ${format(progress.total)}` : ''}${progress.unit === 'bytes' ? '' : ` ${progress.unit}`}` +
+				(total ? ` (${Math.floor(progress.completed * 100 / progress.total)}% of phase)` : ''))
+		}
+		details.push(`${maintenanceDuration(now - active.started_at)} elapsed`, `Last update ${maintenanceDuration(now - active.updated_at)} ago`)
+		return { state, label: name + ' running', detail: details.filter(Boolean).join(' · '), progress }
+	}
+	if (state === 'unknown') {
+		const message = lock?.state === 'stale' ? 'The tape lock is left over from a process that has exited.'
+			: 'A tape lock exists. This server has no operation registered for it.'
+		return { state, label: 'Tape status unknown', detail: last?.error ? message + ' The last operation failed. ' + last.error : message }
+	}
+	if (state === 'failed' && last) return { state, label: (maintenanceNames[last.operation] ?? 'Maintenance') + ' failed', detail: last.error }
+	if (state === 'completed' && last) {
+		const result = last.result ?? {}
+		const details = []
+		if (result.deferred) details.push('Packing deferred. ' + result.deferred)
+		if (result.affected_rows) details.push(`${result.affected_rows.toLocaleString()} affected rows`)
+		if (result.omitted_records) details.push(`${result.omitted_records.toLocaleString()} files omitted`)
+		if (result.unreadable_records) details.push(`${result.unreadable_records.toLocaleString()} unreadable records`)
+		if (result.reclaimed_bytes) details.push(fileSize(result.reclaimed_bytes) + ' reclaimed')
+		if (!details.length && result.repairable === false) details.push('The tape has integrity issues.')
+		return { state, label: (maintenanceNames[last.operation] ?? 'Maintenance') + ' completed', detail: details.join(' · ') }
+	}
+	return { state: 'idle', label: snapshot.attached ? 'Tape idle' : 'No tape open' }
+}
+
 function makeMaintenanceView(element, fileSize, locate) {
 	const byId = id => document.getElementById('trace-' + id)
 	const reduced = matchMedia('(prefers-reduced-motion: reduce)')
-	const labels = {
-		opening: 'Opening the tape',
-		'verify-parity': 'Checking data and parity',
-		'verify-cells': 'Checking data and CRCs',
-		repair: 'Checking slots for repair',
-		'repair-group': 'Reconstructing damaged cells',
-		'repair-durable': 'Repaired slots synced to disk',
-		plan: 'Planning the replacement region',
-		repack: 'Packing the surviving records',
-		parity: 'Writing parity for the candidate',
-		rows: 'Writing candidate rows',
-		reserve: 'Allocating journal space',
-		stage: 'Writing the redo journal',
-		verified: 'Redo journal verified',
-		seal: 'Writing the transaction seal',
-		'seal-durable': 'Transaction seal synced to disk',
-		relocate: 'Copying decoded journal bytes into place',
-		'destination-verified': 'Replacement bytes verified on disk',
-		truncate: 'Removing the unused tail and journal',
-		'commit-durable': 'New tape length synced to disk',
-		'format-upgrade': 'Converting the tape to binary',
-		'format-upgrade-ready': 'Binary candidate verified',
-		'format-upgrade-installed': 'Binary tape installed and backup kept',
-		'recover-rows': 'Rebuilding the stored rows',
-		'recover-files': 'Copying individually verified files',
-		'recover-verifying': 'Verifying the recovered tape',
-		'recovery-installed': 'Repaired tape installed'
-	}
 	let elapsed
 	let animations = []
 	let displayedTransfer
@@ -58,7 +109,7 @@ function makeMaintenanceView(element, fileSize, locate) {
 		if (event.phase === 'reserve') details.push(fileSize(event.temporary_bytes) + ' temporary space from ' + address(event.journal_offset))
 		if (event.phase === 'commit-durable') details.push(fileSize(event.reclaimed_bytes) + ' reclaimed', fileSize(event.tape_bytes) + ' final tape')
 		if (event.records !== undefined) details.push(event.records + ' records packed')
-		byId('status').textContent = event.message || (labels[event.phase] || 'Packing records') + (details.length ? ' · ' + details.join(' · ') : '')
+		byId('status').textContent = event.message || (maintenancePhaseLabels[event.phase] ?? event.phase) + (details.length ? ' · ' + details.join(' · ') : '')
 		const total = event.total ?? event.total_groups
 		const progress = byId('progress')
 		progress.hidden = !total

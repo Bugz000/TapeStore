@@ -63,7 +63,7 @@ function run(action) {
 		notify('')
 		try { await action() }
 		catch (error) {
-			notify(error.message, true)
+			notify(error.message === 'wait for tape maintenance to finish' ? 'Tape maintenance blocked that action.' : error.message, true)
 			try { await refresh() } catch { /* Keep the original error visible. */ }
 		} finally {
 			state.busy = false
@@ -89,8 +89,57 @@ const uploadQueue = makeUploadQueue({
 	}
 })
 
+let maintenanceNeedsRefresh = false
+let interruptedMaintenance = false
+const maintenanceActive = () => !state.maintenanceUnavailable && Boolean(state.maintenance?.active)
+
+function renderTapeStatus(snapshot) {
+	const view = describeTapeMaintenance(snapshot, fileSize)
+	$('tape-status').dataset.state = view.state
+	if ($('tape-status-label').textContent !== view.label) $('tape-status-label').textContent = view.label
+	const detail = interruptedMaintenance && snapshot?.state === 'idle' ? 'TapeStore restarted. The previous operation’s outcome is unknown.' : view.detail
+	$('tape-status-detail').hidden = !detail
+	$('tape-status-detail').textContent = detail || ''
+	$('tape-status-open').hidden = !snapshot?.attached || view.state === 'idle' || state.view === 'maintenance'
+	$('maintenance-live').hidden = view.state === 'running' && !tapeMap.maintenance
+	const bar = $('tape-status-progress')
+	bar.hidden = view.state !== 'running'
+	if (view.progress?.total > 0) {
+		bar.max = view.progress.total
+		bar.value = view.progress.completed
+	} else bar.removeAttribute('value')
+}
+
+function acceptTapeStatus(next) {
+	if (!next) return
+	const before = state.maintenance
+	if (before?.server_id === next.server_id && before.sequence > next.sequence) return
+	if (before?.active && before.server_id !== next.server_id) interruptedMaintenance = true
+	if (next.active || next.last) interruptedMaintenance = false
+	if (before && !next.active && (before.active || next.mount_id !== before.mount_id || next.last && next.last.id !== before.last?.id))
+		maintenanceNeedsRefresh = true
+	state.maintenance = next
+	state.maintenanceUnavailable = false
+	renderTapeStatus(next)
+}
+
+async function pollTapeStatus() {
+	try { acceptTapeStatus(await request('maintenance/status', { signal: AbortSignal.timeout(5000) })) }
+	catch { state.maintenanceUnavailable = true; renderTapeStatus(null) }
+	finally { setTimeout(pollTapeStatus, maintenanceActive() ? 1000 : 2500) }
+	if (maintenanceNeedsRefresh && !state.busy && !state.maintenanceUnavailable && !maintenanceActive()) {
+		maintenanceNeedsRefresh = false
+		void run(async () => {
+			await refresh()
+			await showView(state.mounted ? state.view : 'library', true)
+			if (state.mounted) void showTapeMap()
+		})()
+	}
+}
+
 async function refresh() {
 	const info = await request('info')
+	acceptTapeStatus(info.maintenance)
 	const switched = state.libraryPath !== info.libraryPath
 	state.libraryPath = info.libraryPath
 	state.mounted = info.attached
@@ -122,13 +171,6 @@ async function refresh() {
 		$('upgrade-path').value = source.replace(/\.(tape|bin)$/i, '') + '-recovered.bin'
 	}
 	$('upgrade-help').textContent = 'Compact upgrades the open tape. Use this form to write a separate verified binary copy and open it here.'
-	if (switched || !tapeMap.results && !tapeMap.request) void showTapeMap()
-	const collections = await request('collections')
-	$('collections').replaceChildren(...collections.map(name => {
-		const button = control(name, run(() => useCollection(name)))
-		if (name === state.collection) button.setAttribute('aria-current', 'true')
-		return button
-	}))
 	$('metrics').replaceChildren(...[
 		['Row format', info.row_bytes + ' B · ' + info.row_encoding.toUpperCase()],
 		['Protection', info.redundancy === 'none' ? 'Checksums' : info.redundancy],
@@ -137,6 +179,14 @@ async function refresh() {
 		const card = element('div', undefined, 'metric')
 		card.append(element('span', label), element('strong', metric))
 		return card
+	}))
+	if (maintenanceActive()) return
+	if (switched || !tapeMap.results && !tapeMap.request) void showTapeMap()
+	const collections = await request('collections')
+	$('collections').replaceChildren(...collections.map(name => {
+		const button = control(name, run(() => useCollection(name)))
+		if (name === state.collection) button.setAttribute('aria-current', 'true')
+		return button
 	}))
 }
 
@@ -564,7 +614,7 @@ async function showTapeMap(target = tapeMap.hovered ?? tapeMap.trace, page = 0, 
 		displayTapeMap(target, target.capture)
 		return
 	}
-	if (!state.mounted || tapeMap.maintenance) return
+	if (!state.mounted || tapeMap.maintenance || maintenanceActive()) return
 	const controller = new AbortController()
 	tapeMap.request = controller
 	const map = $('map-rows')
@@ -883,7 +933,7 @@ async function reviewChanges(offset = 0) {
 	else $('change-results').replaceChildren(...(items.length ? items : [element('p', 'No staged changes.', 'empty')]))
 }
 
-async function showView(view) {
+async function showView(view, refreshed = false) {
 	state.view = view
 	if (view !== 'files' && tapeMap.hovered) focusTapeMap(null)
 	for (const button of document.querySelectorAll('[data-view]')) {
@@ -891,17 +941,25 @@ async function showView(view) {
 		else button.removeAttribute('aria-current')
 	}
 	for (const panel of document.querySelectorAll('.view')) panel.hidden = panel.id !== view
+	if (maintenanceActive() && view !== 'library') {
+		renderTapeStatus(state.maintenance)
+		return
+	}
 	if (view === 'library') await browseTapes()
-	if (view === 'documents') { await refresh(); await find(true) }
+	if (view === 'documents') {
+		if (!refreshed) await refresh()
+		if (!maintenanceActive()) await find(true)
+	}
 	if (view === 'files') await browse()
 	if (view === 'changes') await reviewChanges()
 	if (view === 'maintenance') {
-		await refresh()
-		await Promise.all([showPreview(), showMaintenanceSettings()])
+		if (!refreshed) await refresh()
+		if (!maintenanceActive()) await Promise.all([showPreview(), showMaintenanceSettings()])
 	}
 }
 
 for (const button of document.querySelectorAll('[data-view]')) button.addEventListener('click', run(() => showView(button.dataset.view)))
+on('tape-status-open', () => showView('maintenance'))
 on('collection-form', () => useCollection(value('collection')), 'submit')
 on('find-form', () => find(true), 'submit')
 on('next', async () => { state.pages.push(state.next); await find() })
@@ -1149,6 +1207,8 @@ on('maintenance-profile', () => {
 run(async () => {
 	await refresh()
 	if (!state.mounted) return showView('library')
+	if (maintenanceActive()) return showView('maintenance')
 	const collections = await request('collections')
 	await useCollection(collections[0] || 'notes')
 })()
+void pollTapeStatus()

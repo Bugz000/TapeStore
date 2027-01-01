@@ -2936,7 +2936,9 @@ class TapeStore {
 	_verifyRecords(options = {}, chunks) {
 		this.assertOpen()
 		if (this.segments) {
-			const segments = this.segments.map(part => part._verifyRecords(options, chunks))
+			const segments = this.segments.map((part, index) => part._verifyRecords(options.progress ? {
+				...options, progress: event => options.progress({ ...event, segment: index + 1, total_segments: this.segments.length })
+			} : options, chunks))
 			return { ...segments.reduce((total, part) => {
 				const { first_affected_sequence } = part
 				if (total.first_affected_row === undefined && first_affected_sequence !== undefined)
@@ -3650,6 +3652,7 @@ class TapeStore {
 		const redoFile = temp + '.redo.tmp'
 		const sealFile = temp + '.seal.tmp'
 		try {
+			options.progress?.({ phase: 'repack', records: 0 })
 			const result = TapeStore._writeTape(temp, records(), { ...this.options, ...effective, extraDirectories: directories, maxTapeBytes: regionLimit, segmentId,
 				maxSourceSpoolBytes: regionLimit }, this.rowLayout)
 			if (result.tape_bytes > oldBytes) return { ...unchanged, deferred: repair.recovery_required

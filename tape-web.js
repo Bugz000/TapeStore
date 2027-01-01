@@ -15,6 +15,7 @@ const { runMaintenance } = require('./tape-maintenance-worker')
 
 const EDIT_LIMIT = 12 * 1024 * 1024
 const IMPORT_LIMIT = 32 * 1024 * 1024
+const maintenanceRoutes = { 'POST /api/verify': 'verify', 'POST /api/repair': 'repair', 'POST /api/compact': 'compact' }
 const assets = {
 	'/': ['index.html', 'text/html; charset=utf-8'],
 	'/docs': ['docs.html', 'text/html; charset=utf-8'],
@@ -195,10 +196,7 @@ async function route(db, request, response, url) {
 		case 'POST /api/discard': return send(response, db.discard())
 		case 'GET /api/staged': return send(response, db.stagedChanges({ offset: get('offset'), limit: get('limit') }))
 		case 'POST /api/unstage': return send(response, db.unstage(await jsonBody(request)))
-		case 'POST /api/verify': return send(response, db.verify())
-		case 'POST /api/repair': return send(response, db.repair())
 		case 'POST /api/maintenance-settings': return send(response, db.queueMaintenance(await jsonBody(request)))
-		case 'POST /api/compact': return send(response, db.compact(request.headers['content-type'] ? { workspaceBytes: (await jsonBody(request)).workspaceBytes } : undefined))
 		case 'GET /api/export': {
 			let where
 			try { if (get('where') !== undefined) where = JSON.parse(get('where')) }
@@ -290,17 +288,48 @@ function libraryPath(root, relative, creating = false) {
 	return actual
 }
 
-function makeServer(db, { library = db ? path.dirname(db.store.filePath) : process.cwd(), readOnly = db?.store.readOnly ?? false } = {}) {
+function tapeLockStatus(file) {
+	const lock = file + '.lock'
+	try {
+		const stat = fs.lstatSync(lock)
+		if (!stat.isFile() || stat.size > 32) return { state: 'unknown' }
+		const pid = Number(fs.readFileSync(lock, 'utf8'))
+		if (!Number.isSafeInteger(pid) || pid < 1 || pid > 0x7fffffff) return { state: 'unknown' }
+		try { process.kill(pid, 0); return { state: 'live', pid } }
+		catch (error) { return { state: error.code === 'ESRCH' ? 'stale' : 'unknown', pid } }
+	} catch (error) { return error.code === 'ENOENT' ? null : { state: 'unknown' } }
+}
+
+function maintenanceProgress(event) {
+	if (event.groups !== undefined) return { unit: 'groups', completed: event.groups, total: event.total_groups ?? null }
+	if (event.bytes_scanned !== undefined) return { unit: 'bytes', completed: event.bytes_scanned, total: event.total_bytes ?? null }
+	if (event.bytes !== undefined) return { unit: 'bytes', completed: event.bytes, total: event.total ?? null }
+	if (event.records !== undefined) return { unit: 'records', completed: event.records, total: event.total_records ?? null }
+	return null
+}
+
+function makeServer(db, { library = db ? path.dirname(db.store.filePath) : process.cwd(), readOnly = db?.store.readOnly ?? false,
+	maintenanceRunner = runMaintenance } = {}) {
 	const root = fs.realpathSync(library)
 	let tape = db
 	let mountId = tape ? randomUUID() : null
 	let writes = Promise.resolve()
 	let activeRequests = 0
-	let maintenanceRunning = false
-	let maintenanceStatus
+	const serverId = randomUUID()
+	let statusSequence = 0
+	let activeMaintenance = null
+	let lastMaintenance = null
+	let maintenanceTapeInfo
 	let serverClosed = false
 	const status = () => tape ? { ...tape.info(), attached: true, canCreate: !readOnly, mountId, name: path.basename(tape.store.filePath),
 		libraryPath: path.relative(root, tape.store.filePath).split(path.sep).join('/') } : { attached: false, readOnly: true, staged: 0 }
+	const maintenanceStatus = () => {
+		const lock = tape && !activeMaintenance ? tapeLockStatus(tape.store.filePath) : null
+		const belongsToMount = mountId && (lastMaintenance?.mount_id === mountId || lastMaintenance?.opened_mount_id === mountId)
+		const last = belongsToMount || !mountId && lastMaintenance?.detached ? lastMaintenance : null
+		return { state: activeMaintenance ? 'running' : lock ? 'unknown' : last?.state ?? 'idle',
+			server_id: serverId, sequence: ++statusSequence, mount_id: mountId, attached: Boolean(tape), observed_at: Date.now(), active: activeMaintenance, last, lock }
+	}
 	const server = http.createServer({ requestTimeout: 0, headersTimeout: 30000 }, async (request, response) => {
 		response.setHeader('X-Content-Type-Options', 'nosniff')
 		response.setHeader('Cache-Control', 'no-store')
@@ -316,7 +345,8 @@ function makeServer(db, { library = db ? path.dirname(db.store.filePath) : proce
 			if (rest || url.pathname.startsWith('/api/')) {
 				const action = async () => {
 					const key = request.method + ' ' + url.pathname
-					if (key === 'GET /api/info') return send(response, maintenanceStatus ?? status())
+					if (key === 'GET /api/info') return send(response, { ...(maintenanceTapeInfo ?? status()), maintenance: maintenanceStatus() })
+					if (key === 'GET /api/maintenance/status') return send(response, maintenanceStatus())
 					if (key === 'GET /api/tapes') {
 						const directory = libraryPath(root, url.searchParams.get('directory') ?? '')
 						if (!fs.statSync(directory).isDirectory()) throw new TapeDBError('choose a directory', 400)
@@ -328,7 +358,7 @@ function makeServer(db, { library = db ? path.dirname(db.store.filePath) : proce
 						return send(response, { root, directory: path.relative(root, directory).split(path.sep).join('/'),
 							entries: entries.slice(offset, offset + 200), next: offset + 200 < entries.length ? offset + 200 : null, canCreate: !readOnly })
 					}
-					if (maintenanceRunning) throw new TapeDBError('wait for tape maintenance to finish', 409)
+					if (activeMaintenance) throw new TapeDBError('wait for tape maintenance to finish', 409)
 					if (['POST /api/tape/open', 'POST /api/tape/create', 'POST /api/tape/eject'].includes(key)) {
 						const eject = key.endsWith('/eject')
 						const create = key.endsWith('/create')
@@ -361,8 +391,11 @@ function makeServer(db, { library = db ? path.dirname(db.store.filePath) : proce
 						throw new TapeDBError('the tape changed since this upload was queued', 409)
 					}
 					if (!tape) throw new TapeDBError('open a tape first', 409)
-					if (key === 'POST /api/maintenance/live') {
-						const { operation, workspaceBytes, destination } = (await jsonBody(request)) || {}
+					const live = key === 'POST /api/maintenance/live'
+					if (live || Object.hasOwn(maintenanceRoutes, key)) {
+						const input = live || key === 'POST /api/compact' && request.headers['content-type'] ? (await jsonBody(request)) || {} : {}
+						const { workspaceBytes, destination } = input
+						const operation = live ? input.operation : maintenanceRoutes[key]
 						if (!['verify', 'repair', 'compact', 'recover'].includes(operation)) throw new TapeDBError('choose verify, repair, compact, or recover', 400)
 						if (workspaceBytes !== undefined && (!Number.isSafeInteger(workspaceBytes) || workspaceBytes < 256 * 1024 || workspaceBytes > 256 * 1024 ** 2))
 							throw new TapeDBError('workspace must be between 256 KiB and 256 MiB', 400)
@@ -375,16 +408,35 @@ function makeServer(db, { library = db ? path.dirname(db.store.filePath) : proce
 							if (!/\.(tape|bin)$/i.test(output)) throw new TapeDBError('choose a destination ending in .bin or .tape', 400)
 							if (fs.existsSync(output)) throw new TapeDBError('a tape with that name already exists', 409)
 						} else if (operation !== 'verify' && store.readOnly) throw new TapeDBError('the tape is read-only', 403)
-						if (operation !== 'verify' && pending.size) throw new TapeDBError('commit or discard staged changes before maintenance', 409)
+						if (operation !== 'verify' && (live || operation === 'compact') && pending.size)
+							throw new TapeDBError('commit or discard staged changes before maintenance', 409)
 						const released = operation === 'repair' || operation === 'compact'
-						maintenanceStatus = status()
+						const mounted = status()
 						if (released) store.close(false)
-						maintenanceRunning = true
-						response.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8' })
-						response.flushHeaders()
-						const publish = event => { if (!response.destroyed) response.write(JSON.stringify(event) + '\n') }
+						maintenanceTapeInfo = mounted
+						const started = Date.now()
+						activeMaintenance = { id: randomUUID(), operation, mount_id: mountId, tape: mounted.libraryPath,
+							started_at: started, updated_at: started, phase: 'starting', progress: null }
+						const publish = event => { if (live && !response.destroyed) response.write(JSON.stringify(event) + '\n') }
+						const update = event => {
+							Object.assign(activeMaintenance, { phase: event.phase, stage: event.stage ?? null, segment: event.segment ?? null,
+								total_segments: event.total_segments ?? null, updated_at: Date.now(), progress: maintenanceProgress(event) })
+							publish(event)
+						}
+						const finish = (state, details) => {
+							const finished = Date.now()
+							lastMaintenance = { ...activeMaintenance, ...details, state, updated_at: finished, finished_at: finished }
+							activeMaintenance = null
+							maintenanceTapeInfo = null
+						}
 						try {
-							const result = await runMaintenance({ file: store.filePath, operation, workspaceBytes, destination: output }, publish)
+							if (live) {
+								response.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8' })
+								response.flushHeaders()
+							}
+							const storeOptions = Object.fromEntries(Object.entries(store.options).filter(([, value]) => ['string', 'number', 'boolean'].includes(typeof value)))
+							const result = await maintenanceRunner({ file: store.filePath, operation, workspaceBytes, destination: output, storeOptions, trace: live }, update)
+							update({ type: 'progress', phase: 'reopening' })
 							if (output && !store.closed) {
 								const next = TapeDB.open(output)
 								tape.close()
@@ -397,17 +449,20 @@ function makeServer(db, { library = db ? path.dirname(db.store.filePath) : proce
 								const current = fs.statSync(store.filePath)
 								if (operation !== 'verify' || store.openSize !== current.size || store.openMtime !== current.mtimeMs) store._reload()
 							}
+							const { omitted, segments, unreadable_files, ...summary } = result
+							finish('completed', { result: summary, ...(result.opened && { opened_mount_id: mountId }) })
+							if (!live) return send(response, result)
 							publish({ type: 'result', result })
 						} catch (error) {
-							if (released && !serverClosed) {
+							if (activeMaintenance && released && !serverClosed) {
 								try { store._reload() }
-								catch { tape = null }
+								catch { tape = null; mountId = null }
 							}
+							if (activeMaintenance) finish('failed', { error: error.message, detached: !tape })
+							if (!live) throw error
 							publish({ type: 'error', error: error.message })
 						} finally {
-							maintenanceRunning = false
-							maintenanceStatus = null
-							response.end()
+							if (live) response.end()
 						}
 						return
 					}
@@ -419,6 +474,10 @@ function makeServer(db, { library = db ? path.dirname(db.store.filePath) : proce
 				if (['GET', 'HEAD', 'OPTIONS'].includes(request.method)) await action()
 				else {
 					if (!rest && request.headers['x-tapestore-request'] !== 'local') throw new TapeDBError('write requests require X-TapeStore-Request: local', 403)
+					if (activeMaintenance) {
+						request.resume()
+						throw new TapeDBError('wait for tape maintenance to finish', 409)
+					}
 					const work = writes.then(action)
 					writes = work.catch(() => {})
 					await work

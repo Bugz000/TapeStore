@@ -39,6 +39,11 @@
       </div>
     </aside>
     <main>
+      <section id="tape-status" class="tape-status" aria-label="Tape status">
+        <div class="inline between"><strong id="tape-status-label" role="status">Checking tape status…</strong><button id="tape-status-open" type="button" hidden>Maintenance details</button></div>
+        <p id="tape-status-detail" hidden></p>
+        <progress id="tape-status-progress" aria-label="Current maintenance phase" hidden></progress>
+      </section>
       <div id="notice" role="status" aria-live="polite" class="notice" hidden></div>
       <section id="library" class="view" aria-labelledby="library-title" hidden>
         <div class="view-head"><h1 id="library-title">Open a tape</h1></div>
@@ -135,7 +140,7 @@
           <p id="upgrade-help" class="empty"></p>
           <div class="inline wrap"><label>Destination<input id="upgrade-path" required></label><button id="upgrade-submit" type="submit">Update to binary</button></div>
         </form>
-        <article class="panel maintenance-live" aria-labelledby="maintenance-live-title">
+        <article id="maintenance-live" class="panel maintenance-live" aria-labelledby="maintenance-live-title">
           <div class="inline between"><h2 id="maintenance-live-title">Live maintenance</h2><span id="trace-clock" class="trace-clock"></span></div>
           <p id="trace-status" role="status">Run a repair or compaction to see the tape change.</p>
           <progress id="trace-progress" aria-label="Current maintenance phase" hidden></progress>
