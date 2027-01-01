@@ -88,6 +88,46 @@ test('archive uploads commit together, show safe previews and support rename and
 	await call('/api/file?path=finished/example.html', { status: 404 })
 })
 
+test('replaying committed multipart files does not append duplicate versions', async context => {
+	const { call, db, file } = await workspace(context)
+	const key = 'media/sha256-sample.bin'
+	const bytes = Buffer.from('archive media bytes')
+	const upload = async (files, status = 201) => {
+		const form = new FormData()
+		form.append('paths', JSON.stringify(files.map(([name]) => name)))
+		for (const [name, data] of files) form.append('files', new Blob([data]), path.posix.basename(name))
+		return (await call('/api/upload', { method: 'POST', body: form, status })).result
+	}
+	const first = await upload([[key, bytes]])
+	assert.equal(first.commit.changed, 1)
+	const original = fs.readFileSync(file)
+	const sequence = db.store.stat(key).sequence
+	db.putFile(key, Buffer.from('a draft to discard'))
+	const replay = await upload([[key, bytes]])
+	assert.equal(replay.files, 1)
+	assert.equal(replay.bytes, bytes.length)
+	assert.equal(replay.commit.changed, 0)
+	assert.equal(replay.commit.appended_bytes, 0)
+	assert.equal(replay.commit.generation, first.commit.generation)
+	assert.ok(fs.readFileSync(file).equals(original))
+	assert.equal(db.pending.size, 0)
+	const mixed = await upload([[key, bytes], ['second.bin', Buffer.from('new')]])
+	assert.equal(mixed.files, 2)
+	assert.equal(mixed.commit.changed, 1)
+	assert.equal(db.store.stat(key).sequence, sequence)
+	const streamed = 'streamed.bin'
+	await db.store.writeFile(streamed, [bytes], { chunkBytes: 6 })
+	assert.equal(db.store.openFile(streamed).chunked, true)
+	assert.equal((await upload([[streamed, bytes]])).commit.changed, 0)
+	const replacement = Buffer.from('changed media bytes')
+	assert.equal((await upload([[key, replacement]])).commit.changed, 1)
+	assert.deepEqual(db.getFile(key).data, replacement)
+	const other = TapeDB.open(file)
+	try { other.storeFiles([{ path: key, data: bytes }]) }
+	finally { other.close() }
+	assert.match((await upload([[key, replacement]], 500)).error, /tape changed/)
+})
+
 test('downloads and media support byte ranges, HEAD, and safe resume after file replacement', async context => {
 	const { call } = await workspace(context)
 	const file = '/api/file?path=audio.wav'

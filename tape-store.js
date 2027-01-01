@@ -3365,12 +3365,42 @@ class TapeStore {
 		})
 	}
 
-	commit() {
+	commit({ skipIdenticalFiles = false } = {}) {
 		this.assertOpen()
 		if (this.readOnly) throw new Error('tape was opened read-only')
 		if (this.writingFile) throw new Error('a streaming file write is in progress')
 		if (!this.pending.size) return { generation: Number(this.generation), changed: 0 }
-		return this._withWriteLock(() => this._appendLocked([...this.pending.values()]))
+		return this._withWriteLock(() => {
+			const pending = [...this.pending.values()]
+			const records = skipIdenticalFiles ? pending.filter(record => !this._matchesFileContents(record)) : pending
+			if (records.length) return this._appendLocked(records)
+			this.pending.clear()
+			return { generation: Number(this.generation), changed: 0, appended_bytes: 0, tape_bytes: this.openSize }
+		})
+	}
+
+	_matchesFileContents({ path, value, contentType, kind }) {
+		if (kind !== 'record' || !Buffer.isBuffer(value)) return false
+		const entry = this._find(path)
+		if (entry?.kind !== 'record') return false
+		try {
+			if (entry.pageOffset === undefined && entry.id !== FILE_MANIFEST_ID) {
+				const part = this.segments?.[entry.segment] ?? this
+				const header = part._readRange(entry.frameOffset, FRAME_HEADER_BYTES)
+				if (header.readUInt32BE(20) !== value.length) return false
+			}
+			const file = this.openFile(path)
+			if (file.contentType !== contentType || file.rawLength !== value.length) return false
+			let offset = 0
+			for (const bytes of file.read()) {
+				if (!bytes.equals(value.subarray(offset, offset + bytes.length))) return false
+				offset += bytes.length
+			}
+			return offset === value.length
+		} catch {
+			// A bad prior record must not count as a successful replay.
+			return false
+		}
 	}
 
 	_appendLocked(records) {

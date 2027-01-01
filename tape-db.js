@@ -169,7 +169,7 @@ class TapeDB {
 		return { ...existing.document, ...JSON.parse(normalizeDocument(changes).json) }
 	}
 
-	_commitChanges(changes) {
+	_commitChanges(changes, options) {
 		this.store.assertOpen()
 		if (this.store.readOnly) throw new TapeDBError('database is read-only', 403)
 		if (this.store.pending.size) throw new TapeDBError('the tape has pending writes outside this workspace', 409)
@@ -179,7 +179,7 @@ class TapeDB {
 				if (entry.deleted) this.store.delete(key)
 				else this.store.add({ path: key, id: entry.id, value: entry.value, contentType: entry.contentType })
 			}
-			result = this.store.commit()
+			result = this.store.commit(options)
 		} catch (error) {
 			this.store.pending.clear()
 			throw error
@@ -566,7 +566,7 @@ class TapeDB {
 			bytes += data.length
 			changes.set(key, { value: data, contentType: 'application/octet-stream' })
 		}
-		return { files: changes.size, bytes, commit: this._commitChanges(changes) }
+		return { files: changes.size, bytes, commit: this._commitChanges(changes, { skipIdenticalFiles: true }) }
 	}
 
 	moveFile(from, to) {
