@@ -3,7 +3,6 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#101b1b">
   <title>TapeStore Workspace</title>
   <link rel="stylesheet" href="/style.css">
   <script src="/maintenance.js" defer></script>
@@ -11,10 +10,9 @@
   <script src="/app.js" defer></script>
 </head>
 <body class="workspace-shell">
-  <a class="skip-link" href="#workspace-main">Skip to workspace</a>
   <header class="topbar">
-    <a class="brand" href="/" aria-label="TapeStore home">Tape<span>Store</span></a>
-    <div class="tape-name" id="tape-name" aria-label="Current tape" aria-live="polite">Opening tape…</div>
+    <a class="brand" href="/">Tape<span>Store</span></a>
+    <div class="tape-name" id="tape-name">Opening tape…</div>
     <div class="session-tools">
       <span id="staged" aria-live="polite"></span>
       <button id="review" type="button" hidden>Review changes</button>
