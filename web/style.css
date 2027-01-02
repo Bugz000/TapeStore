@@ -230,9 +230,9 @@ pre { margin: .35rem 0; white-space: pre-wrap; overflow-wrap: anywhere; color: v
 .tape-status p { flex: 1 1 13rem; margin: 0; font-size: .77rem; color: var(--muted); }
 .tape-status button { min-height: 1.4rem; padding: .1rem .4rem; font-size: .74rem; }
 .tape-status[data-state=running] { border-color: var(--green); }
-.tape-status[data-state=running]::before { background: var(--accent); box-shadow: 0 0 0 .2rem #f3bb731c; }
-.tape-status[data-state=failed], .tape-status[data-state=unknown] { border-color: var(--accent); }
-.tape-status[data-state=failed]::before, .tape-status[data-state=unknown]::before { background: var(--danger); box-shadow: 0 0 0 .2rem #ffc0ad1c; }
+.tape-status:is([data-state=running], [data-state=queued])::before { background: var(--accent); box-shadow: 0 0 0 .2rem #f3bb731c; }
+.tape-status:is([data-state=failed], [data-state=blocked], [data-state=unknown]) { border-color: var(--accent); }
+.tape-status:is([data-state=failed], [data-state=blocked], [data-state=unknown])::before { background: var(--danger); box-shadow: 0 0 0 .2rem #ffc0ad1c; }
 .tape-status progress { width: 100%; height: .55rem; accent-color: var(--green); }
 
 .upload-queue{margin-bottom:var(--gap)}.upload-queue h2{margin:0 0 .3rem}
