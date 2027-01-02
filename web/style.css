@@ -265,11 +265,14 @@ pre { margin: .35rem 0; white-space: pre-wrap; overflow-wrap: anywhere; color: v
 .map-legend li{border-radius:4px;padding:.15rem .35rem;font-size:.72rem;white-space:nowrap}
 .map-rows{flex:1;min-height:2rem;position:relative;background:#0b1415;border:1px solid var(--edge);border-radius:3px;overflow:auto;padding:2px;font:var(--map-font-size,7px)/8px "Segoe UI Symbol",Consolas,monospace;white-space:pre;overscroll-behavior:contain;overflow-anchor:none;scrollbar-gutter:stable;contain:strict}
 .map-measure{position:absolute;visibility:hidden;pointer-events:none}
+.braille-blank{display:inline-block;width:calc(var(--braille-cell) * var(--braille-cells))}
 .map-rows[data-format=hex]{font:var(--map-font-size,8px)/9px Consolas,"Courier New",monospace}
 .map-spacer{position:relative;min-width:100%}.map-window{position:absolute;left:0}
 .map-line{display:block;width:max-content;height:8px}.map-rows[data-format=hex] .map-line{height:9px}.map-values{display:block}
 .map-line[data-missing]{background:repeating-linear-gradient(135deg,#391d24 0 3px,#6b2b37 3px 6px)}.map-line[data-missing] .map-run{background:transparent;color:#ffc1a6}
 .map-run{display:inline-block;position:relative;cursor:crosshair}
+.map-rows[data-format=braille] .map-run{width:calc(var(--braille-cell) * var(--braille-cells))}
+.map-rows[data-format=braille] .map-line[data-missing] .map-run{letter-spacing:var(--braille-missing-spacing)}
 .map-run[data-context]{opacity:.15}
 .map-run[data-context]:hover{opacity:.65}
 .map-run[data-focus]{outline:1px solid var(--accent);outline-offset:-1px;opacity:1;background:#4d6337;color:#f1ffda}

@@ -358,21 +358,45 @@ function clearFile() {
 
 function wholeTape(result) { return result && Number.isSafeInteger(result.from) && !result.path }
 
+function glyphAdvance(surface, glyph, fontSize) {
+	const measure = element('span', glyph.repeat(16), 'map-measure')
+	measure.setAttribute('aria-hidden', 'true')
+	if (fontSize !== undefined) measure.style.fontSize = fontSize + 'px'
+	surface.append(measure)
+	const cellWidth = measure.getBoundingClientRect().width / 16
+	measure.remove()
+	return cellWidth
+}
+
 function fitMapColumns(map, format) {
 	const hex = format === 'hex'
 	const baseSize = hex ? 8 : 7
 	const minSize = hex ? 7 : 5
-	const measure = element('span', (hex ? '00 ' : '⣿').repeat(16), 'map-measure')
-	measure.setAttribute('aria-hidden', 'true')
-	measure.style.fontSize = baseSize + 'px'
-	map.append(measure)
-	const cellWidth = measure.getBoundingClientRect().width / 16
-	measure.remove()
+	const cellWidth = glyphAdvance(map, hex ? '00 ' : '⣿', baseSize)
 	const available = map.clientWidth - 8
 	const columns = [128, 64, 32].find(count => cellWidth * count * minSize / baseSize <= available) ?? 16
 	const size = Math.min(baseSize, Math.max(minSize, Math.floor(10 * available * baseSize / (cellWidth * columns)) / 10))
 	map.style.setProperty('--map-font-size', size + 'px')
 	return columns
+}
+
+function setBrailleAdvance(surface, map = false) {
+	const advance = Math.round(glyphAdvance(surface, '⣿') * 64) / 64
+	surface.style.setProperty('--braille-cell', advance + 'px')
+	if (map) surface.style.setProperty('--braille-missing-spacing', (advance - glyphAdvance(surface, '·')) + 'px')
+}
+
+function appendBraille(parent, glyphs) {
+	// A zero byte must occupy one column even when the font draws U+2800 narrower.
+	for (const [part] of glyphs.matchAll(/\u2800+|[^\u2800]+/g)) {
+		if (part[0] !== '\u2800') {
+			parent.append(part)
+			continue
+		}
+		const blank = element('span', part, 'braille-blank')
+		blank.style.setProperty('--braille-cells', part.length)
+		parent.append(blank)
+	}
 }
 
 function resizeTapeMap() {
@@ -385,6 +409,7 @@ function resizeTapeMap() {
 	const selected = value('map-width')
 	const columns = selected === 'auto' ? fitMapColumns(map, format) : Number(selected)
 	if (selected !== 'auto') map.style.removeProperty('--map-font-size')
+	if (format === 'braille') setBrailleAdvance(map, true)
 	if (columns !== tapeMap.columns || format !== tapeMap.format) {
 		tapeMap.columns = columns
 		tapeMap.format = format
@@ -459,7 +484,11 @@ function renderTapeMap(scrollTop = $('map-rows').scrollTop) {
 					const slice = bytes?.slice(from, to) || Array(to - from).fill(null)
 					const content = hex ? slice.map(byte => byte ?? '??').join(' ') + ' '
 						: slice.map(byte => byte ? String.fromCharCode(0x2800 + parseInt(byte, 16)) : '·').join('')
-					const part = element('span', content, 'map-run map-' + run.kind + (damaged || !bytes ? ' map-damaged' : ''))
+					const part = element('span', hex ? content : undefined, 'map-run map-' + run.kind + (damaged || !bytes ? ' map-damaged' : ''))
+					if (!hex) {
+						part.style.setProperty('--braille-cells', to - from)
+						appendBraille(part, content)
+					}
 					part.dataset.from = from
 					part.dataset.to = to
 					if (dimmed) part.dataset.context = 'true'
@@ -1139,12 +1168,24 @@ async function showPreview() {
 	const format = value('preview-format')
 	const { rows } = await request('preview', { params: { rows: value('preview-rows'), format } })
 	const width = Number(value('preview-width'))
-	$('braille').textContent = rows.trimEnd().split('\n').flatMap(row => {
+	const lines = rows.trimEnd().split('\n').flatMap(row => {
 		const cells = format === 'hex' ? row.split(' ') : [...row]
 		const lines = []
 		for (let start = 0; start < cells.length; start += width) lines.push(cells.slice(start, start + width).join(format === 'hex' ? ' ' : ''))
 		return lines
-	}).join('\n')
+	})
+	const preview = $('braille')
+	if (format === 'hex') {
+		preview.textContent = lines.join('\n')
+		return
+	}
+	setBrailleAdvance(preview)
+	const fragment = document.createDocumentFragment()
+	for (const [index, line] of lines.entries()) {
+		if (index) fragment.append('\n')
+		appendBraille(fragment, line)
+	}
+	preview.replaceChildren(fragment)
 }
 async function maintain(route, wait, summarize, input) {
 	if (route === 'recover') requireIdleUploads()

@@ -42,6 +42,21 @@ test('the tape map fits the pane and preserves its physical row when changing fo
 	assert.equal(map.scrollTop, 200 * 9)
 })
 
+test('the Braille map reserves columns for blank cells and keeps them copyable', () => {
+	const app = fs.readFileSync(path.join(__dirname, 'web', 'app.js'), 'utf8')
+	const element = (_, textContent, className) => {
+		const style = new Map()
+		return { textContent, className, style: { setProperty: (key, value) => style.set(key, value) }, properties: style }
+	}
+	const render = vm.runInNewContext(app.slice(app.indexOf('function appendBraille'), app.indexOf('function resizeTapeMap')) + '\nappendBraille', { element })
+	const parts = []
+	const row = '\u2800'.repeat(64) + '\u282f' + '\u2800'.repeat(63)
+	render({ append: part => parts.push(part) }, row)
+	assert.deepEqual(parts.map(part => typeof part === 'string' ? part : part.className), ['braille-blank', '\u282f', 'braille-blank'])
+	assert.deepEqual([parts[0].properties.get('--braille-cells'), parts[2].properties.get('--braille-cells')], [64, 63])
+	assert.equal(parts.map(part => part.textContent ?? part).join(''), row)
+})
+
 async function workspace(context, options = {}, serverOptions) {
 	const directory = fs.mkdtempSync(path.join(baseDir, 'workspace-test-'))
 	const file = path.join(directory, 'main.tape')
