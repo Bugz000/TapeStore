@@ -34,6 +34,9 @@ const maintenancePhaseLabels = {
 }
 
 const maintenanceNames = { compact: 'Compaction', verify: 'Verification', repair: 'Repair', recover: 'Binary recovery' }
+const operationNames = { upload: 'File upload', import: 'NDJSON import', flush: 'Commit', transact: 'Transaction', rest: 'REST request' }
+const operationPhases = { waiting: 'Waiting for the write queue', receiving: 'Receiving request data', processing: 'Processing request',
+	importing: 'Committing records', committed: 'Files committed' }
 
 function maintenanceDuration(milliseconds) {
 	const seconds = Math.max(0, Math.floor(milliseconds / 1000))
@@ -41,9 +44,32 @@ function maintenanceDuration(milliseconds) {
 	return minutes ? `${minutes}m ${seconds % 60}s` : `${seconds}s`
 }
 
+function describeRequestActivity(activity, now, fileSize) {
+	const job = activity.active ?? activity.queue.next ?? activity.last
+	const state = activity.state
+	const name = operationNames[job.operation] ?? (job.operation.startsWith('tape/') ? 'Tape library' : 'Tape request')
+	if (state === 'failed' || state === 'blocked') return { state, label: name + ' ' + state, detail: job.error.message }
+	if (state === 'completed') return { state, label: name + ' completed' }
+	const details = [job.collection, operationPhases[job.phase] ?? job.phase]
+	const progress = job.progress
+	if (progress) {
+		const format = progress.unit === 'bytes' ? fileSize : value => value.toLocaleString()
+		const unit = progress.unit === 'bytes' ? '' : ' ' + progress.unit
+		details.push(format(progress.completed) + (progress.total !== null ? ' / ' + format(progress.total) : '') + unit)
+	}
+	if (activity.queue.count) details.push(activity.queue.count + ' queued')
+	const lastUpdate = job.last_progress_at ?? job.updated_at
+	details.push('Last update ' + maintenanceDuration(now - lastUpdate) + ' ago')
+	return { state, label: name + ' ' + state, detail: details.filter(Boolean).join(' · '), progress }
+}
+
 function describeTapeMaintenance(snapshot, fileSize) {
 	if (!snapshot) return { state: 'unknown', label: 'Tape status unavailable', detail: 'Waiting for a response from the TapeStore server.' }
 	const { active, last, lock, state, observed_at: now } = snapshot
+	const activity = snapshot.activity
+	if (!active && activity && activity.state !== 'unknown' &&
+		(activity.active || activity.queue.next || activity.last && activity.last.id !== last?.id))
+		return describeRequestActivity(activity, now, fileSize)
 	if (state === 'running' && active) {
 		const name = maintenanceNames[active.operation] ?? 'Maintenance'
 		const phase = active.phase === 'index-load' && active.stage === 'complete' ? 'Tape index loaded' : maintenancePhaseLabels[active.phase] ?? active.phase

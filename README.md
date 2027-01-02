@@ -23,7 +23,7 @@ Press Ctrl+C in the server terminal to close the Web UI. A maintenance operation
 
 The Web UI fills the window. On a wide screen the record editor sits beside the table, and the file preview sits beside the file list. The navigation, active view, and tape map scroll independently. On small screens the tape map docks below the workspace.
 
-The **Tape status** strip stays visible across desktop workspace views. It shows the running maintenance operation, its current phase, and the last reported progress. Open another tab or reload to follow the same operation. You can also see when an operation finishes or fails. TapeStore shows an unknown state when it sees a lock it cannot attribute to a worker.
+The **Tape status** strip stays visible across desktop workspace views. It shows what the server is doing, including upload bytes, queued requests, import progress, and maintenance phases. Open another tab or reload to see the same state. A lock the server cannot attribute appears as unknown.
 
 Tapes created with the deployed V9 release will remain readable in future TapeStore releases. Open them as usual and run **Compact tape** when a storage upgrade is available.
 
@@ -191,7 +191,7 @@ The server listens on loopback for one local user. Write requests under `/api/` 
 | `POST /api/get-many`, `/api/find`, `/api/aggregate`, `/api/index` | Query `collection`. Bodies use `ids`, the find/aggregate options, or `field`. |
 | `POST /api/flush`, `/api/discard`, `/api/verify`, `/api/repair` | No body. Verification reads committed data. |
 | `POST /api/maintenance/live` | Streams NDJSON progress and a final result for `{ "operation": "verify" }`, `"repair"`, `"compact"`, or `"recover"`. Compaction accepts `workspaceBytes`. Recovery takes a new `destination` path within the library and opens the verified copy. |
-| `GET /api/maintenance/status` | Query the server's current `state`, `active` operation, and latest terminal `last` result. It remains available during maintenance. `GET /api/info` includes the same status under `maintenance`. |
+| `GET /api/maintenance/status` | Read maintenance and HTTP activity, write queue, lock, and recent outcomes. `GET /api/info` includes the same snapshot under `maintenance`. |
 | `GET /api/staged`, `POST /api/unstage` | Review staged work or remove one staged key. |
 | `GET /api/maintenance` | Applied settings, desired settings, and a suffix plan. `plan.format_upgrade` describes a pending upgrade and estimates candidate bytes. Optional query parameter `workspace` is in bytes. |
 | `POST /api/maintenance-settings`, `/api/compact` | Queue a settings object or cancel with JSON `null`. Compact takes optional `{ "workspaceBytes": 67108864 }`. If it upgrades the tape, both compaction endpoints return `format_upgrade` and the `previous` backup path. |
@@ -298,6 +298,34 @@ The live view receives events from a maintenance worker while the production eng
 The JSON and live maintenance routes share the same worker lifecycle. `GET /api/maintenance/status` reports `idle`, `running`, `completed`, `failed`, or `unknown`. `server_id` identifies the server runtime, `mount_id` identifies the attached tape session, and `sequence` orders observations. `active` includes the operation ID, tape path, current phase, start and last-update timestamps in Unix milliseconds, and a progress counter when available. Counters identify their unit and have `total: null` when the engine cannot report a total. Counts apply to the reported phase or segment. The API retains the latest result or error for the current mount until the server restarts. Use the original maintenance response for detailed repair and omission lists.
 
 Closing a tab leaves a server maintenance job running. A fresh server runtime starts with a new `server_id`. If a tape lock is present without a registered job, the status is `unknown` and `lock.state` reports `live`, `stale`, or `unknown` based on the lock owner. A live lock only establishes that the recorded process exists. Checking status leaves the lock in place. Verification run outside the Web server does not publish progress to the Web UI.
+
+#### HTTP activity and write queue
+
+Read `activity` from `GET /api/maintenance/status` or `maintenance.activity` from `GET /api/info`. The existing maintenance fields continue to report maintenance. `activity` covers the server's serialized HTTP requests, including uploads, NDJSON imports, and maintenance. Use the `X-TapeStore-Operation` response header to match a request to its job ID.
+
+- `state` is `idle`, `queued`, `running`, `blocked`, `failed`, `completed`, or `unknown`. Status reads bypass the write queue.
+- `active` and `queue.next` describe the current and next job. Each includes its ID, mount, route, operation, phase, collection when supplied, and timestamps in Unix milliseconds. `queue.count` counts all waiting jobs. `last_progress_at` only advances on reported progress.
+- `progress` counts request bytes received, records committed during NDJSON import, or the current maintenance phase. A completed upload reports files accepted. A known positive total adds `percent`. Receiving all bytes is a transport milestone. The job completes after TapeStore finishes processing them.
+- `last`, `last_failure`, and `last_success_at` retain the latest outcome, latest failure, and time of the latest success for the mounted tape in this server runtime. A failure includes its operation ID, route, phase, and `error` with `code`, `http_status`, and `message`.
+- `lock` is `null` if no lock is observed. It reports the observed PID, age since the lock file was written, and whether the lock is tied to this server's streaming upload. An unattributed lock has `source: "untracked"` and `operation_id: null`. Use the originating tool's own progress counters for external extractors and direct library clients.
+
+An idle server has no active or queued job.
+
+```json
+{"state":"idle","active":null,"queue":{"count":0,"next":null},"last":null,"last_failure":null,"last_success_at":null,"lock":null}
+```
+
+While receiving an upload, the active job can report partial request bytes.
+
+```json
+{"state":"running","active":{"id":"upload-id","route":"PUT /api/file","phase":"receiving","last_progress_at":1798848000000,"progress":{"unit":"bytes","completed":1024,"total":4096,"percent":25}},"queue":{"count":0,"next":null}}
+```
+
+A request rejected during maintenance appears under `last_failure`. The maintenance job remains active.
+
+```json
+{"state":"running","active":{"id":"maintenance-id","operation":"compact"},"last_failure":{"id":"request-id","route":"POST /api/import","state":"blocked","blocked_by":"maintenance-id","error":{"code":"MAINTENANCE_ACTIVE","http_status":409,"message":"wait for tape maintenance to finish"}}}
+```
 
 Queued settings are tape records. The Web UI controls codec, level, page record limit, structural encodings, deduplication and parity. The Balanced preset uses Brotli quality 6. Previously saved maintenance settings remain authoritative until a new setting is queued. A partial suffix pass keeps whole-tape settings pending. A pass that would expand the selected region or exceed the workspace reports deferral. `node --test tape-maintenance.test.js` exercises actual process exits, journal corruption, tail reclamation, settings and legacy migration.
 

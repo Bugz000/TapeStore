@@ -730,6 +730,11 @@ test('maintenance status remains visible to other clients and the UI agrees with
 		assert.equal(node('tape-status-progress').hidden, true)
 		await call('/api/collections', { status: 409 })
 		await call('/api/compact', { method: 'POST', status: 409 })
+		const blocked = (await status()).activity
+		assert.equal(blocked.active.id, running.active.id)
+		assert.equal(blocked.last_failure.state, 'blocked')
+		assert.equal(blocked.last_failure.blocked_by, running.active.id)
+		assert.equal(blocked.last_failure.error.code, 'MAINTENANCE_ACTIVE')
 		controller.abort()
 		assert.equal((await status()).active.id, running.active.id)
 		complete.resolve({ verified: true, reclaimed_bytes: 256 })
@@ -753,11 +758,102 @@ test('maintenance status remains visible to other clients and the UI agrees with
 	} finally { controller.abort(); complete.resolve({ verified: true }) }
 })
 
+test('operation status follows a stalled upload and its write queue, then retains the latest failure', async context => {
+	const { call, origin } = await workspace(context)
+	const presenter = fs.readFileSync(path.join(__dirname, 'web', 'maintenance.js'), 'utf8')
+	const describe = vm.runInNewContext(presenter + '\ndescribeTapeMaintenance')
+	const status = async () => {
+		const { result } = await call('/api/maintenance/status')
+		const shown = describe(result, String)
+		return { ...result.activity, shown }
+	}
+	const waitFor = async predicate => {
+		for (let i = 0; i < 100; i++) {
+			const activity = await status()
+			if (predicate(activity)) return activity
+			await new Promise(resolve => setTimeout(resolve, 15))
+		}
+		assert.fail('expected request activity was not observed')
+	}
+	assert.equal((await status()).state, 'idle')
+	const abort = new AbortController()
+	let stream
+	const body = new ReadableStream({ start(controller) {
+		stream = controller
+		controller.enqueue(Buffer.from('first'))
+	} })
+	const headers = { 'X-TapeStore-Request': 'local' }
+	const upload = fetch(origin + '/api/file?path=sample.bin', { method: 'PUT', duplex: 'half', body,
+		signal: abort.signal, headers: { ...headers, 'Content-Length': '10' } })
+	upload.catch(() => {})
+	let flush
+	try {
+		const receiving = await waitFor(activity => activity.active?.progress?.completed === 5)
+		assert.equal(receiving.state, 'running')
+		assert.equal(receiving.active.route, 'PUT /api/file')
+		assert.equal(receiving.active.operation, 'upload')
+		assert.equal(receiving.active.phase, 'receiving')
+		assert.ok(receiving.active.last_progress_at >= receiving.active.started_at)
+		assert.deepEqual(receiving.active.progress, { unit: 'bytes', completed: 5, total: 10, percent: 50 })
+		assert.equal(receiving.shown.label, 'File upload running')
+		assert.match(receiving.shown.detail, /Receiving request data · 5 \/ 10/)
+		assert.equal(receiving.lock.source, 'server')
+		assert.equal(receiving.lock.operation_id, receiving.active.id)
+		assert.equal(receiving.lock.pid, process.pid)
+		assert.ok(receiving.lock.age_ms >= 0)
+		assert.deepEqual((await call('/api/info')).result.maintenance.activity.active, receiving.active)
+
+		flush = fetch(origin + '/api/flush', { method: 'POST', headers, signal: abort.signal })
+		flush.catch(() => {})
+		const queued = await waitFor(activity => activity.queue.count === 1)
+		assert.equal(queued.active.id, receiving.active.id)
+		assert.equal(queued.queue.next.state, 'queued')
+		assert.equal(queued.queue.next.started_at, null)
+		assert.equal(queued.queue.next.route, 'POST /api/flush')
+		assert.equal(queued.queue.next.blocked_by, receiving.active.id)
+		stream.enqueue(Buffer.from('later'))
+		stream.close()
+		const uploaded = await upload
+		assert.equal(uploaded.status, 200)
+		assert.equal(uploaded.headers.get('X-TapeStore-Operation'), receiving.active.id)
+		await uploaded.json()
+		const flushed = await flush
+		assert.equal(flushed.headers.get('X-TapeStore-Operation'), queued.queue.next.id)
+		await flushed.json()
+		const complete = await status()
+		assert.equal(complete.state, 'completed')
+		assert.equal(complete.last.id, queued.queue.next.id)
+		assert.equal(complete.last_success_at, complete.last.finished_at)
+		assert.equal(complete.lock, null)
+
+		const imported = await call('/api/import?collection=notes', { method: 'POST',
+			body: '{"id":"one","document":{"count":1}}\n' })
+		assert.equal(imported.result.imported, 1)
+		assert.deepEqual((await status()).last.progress, { unit: 'records', completed: 1, total: null })
+		await call('/api/import?collection=notes', { method: 'POST', body: '{{\n', status: 400 })
+		const failed = await status()
+		assert.equal(failed.state, 'failed')
+		assert.equal(failed.last_failure.collection, 'notes')
+		assert.equal(failed.last_failure.error.code, 'REQUEST_REJECTED')
+		assert.equal(failed.last_failure.error.http_status, 400)
+		assert.match(failed.last_failure.error.message, /NDJSON line 1/)
+		assert.equal(failed.last_failure.id, failed.last.id)
+		assert.ok(failed.last_success_at <= failed.last.finished_at)
+		assert.equal(failed.shown.label, 'NDJSON import failed')
+	} finally {
+		abort.abort()
+		await Promise.allSettled([upload, flush])
+	}
+})
+
 test('a new server reports an abandoned writer lock as unknown and carries no active job from the old runtime', async context => {
 	const { call, file } = await workspace(context)
 	const first = (await call('/api/maintenance/status')).result
 	fs.writeFileSync(file + '.lock', String(process.pid))
 	const external = (await call('/api/maintenance/status')).result
+	assert.equal(external.activity.state, 'unknown')
+	assert.equal(external.activity.lock.source, 'untracked')
+	assert.equal(external.activity.lock.operation_id, null)
 	assert.deepEqual(external.lock, { state: 'live', pid: process.pid })
 	assert.equal(external.state, 'unknown')
 	assert.equal(external.active, null)

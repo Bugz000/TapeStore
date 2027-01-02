@@ -101,8 +101,10 @@ function renderTapeStatus(snapshot) {
 	const detail = interruptedMaintenance && snapshot?.state === 'idle' ? 'TapeStore restarted. The previous operation’s outcome is unknown.' : view.detail
 	$('tape-status-detail').hidden = !detail
 	$('tape-status-detail').textContent = detail || ''
-	$('tape-status-open').hidden = !snapshot?.attached || view.state === 'idle' || state.view === 'maintenance'
-	$('maintenance-live').hidden = view.state === 'running' && !tapeMap.maintenance
+	const otherActivity = !snapshot?.active && (snapshot?.activity?.active || snapshot?.activity?.queue.next ||
+		snapshot?.activity?.last && snapshot.activity.last.id !== snapshot.last?.id)
+	$('tape-status-open').hidden = !snapshot?.attached || view.state === 'idle' || otherActivity || state.view === 'maintenance'
+	$('maintenance-live').hidden = Boolean(snapshot?.active) && !tapeMap.maintenance
 	const bar = $('tape-status-progress')
 	bar.hidden = view.state !== 'running'
 	if (view.progress?.total > 0) {
@@ -127,7 +129,10 @@ function acceptTapeStatus(next) {
 async function pollTapeStatus() {
 	try { acceptTapeStatus(await request('maintenance/status', { signal: AbortSignal.timeout(5000) })) }
 	catch { state.maintenanceUnavailable = true; renderTapeStatus(null) }
-	finally { setTimeout(pollTapeStatus, maintenanceActive() ? 1000 : 2500) }
+	finally {
+		const running = maintenanceActive() || !state.maintenanceUnavailable && state.maintenance?.activity?.active
+		setTimeout(pollTapeStatus, running ? 1000 : 2500)
+	}
 	if (maintenanceNeedsRefresh && !state.busy && !state.maintenanceUnavailable && !maintenanceActive()) {
 		maintenanceNeedsRefresh = false
 		void run(async () => {

@@ -7,6 +7,7 @@ const { isUtf8 } = require('node:buffer')
 const { createHash, randomUUID } = require('node:crypto')
 const { Readable } = require('node:stream')
 const { pipeline } = require('node:stream/promises')
+const { setImmediate: yieldToRequests } = require('node:timers/promises')
 const { TapeDB, TapeDBError } = require('./tape-db')
 const { postgrest } = require('./tape-postgrest')
 const { TapeStore } = require('./tape-store')
@@ -16,6 +17,8 @@ const { runMaintenance } = require('./tape-maintenance-worker')
 const EDIT_LIMIT = 12 * 1024 * 1024
 const IMPORT_LIMIT = 32 * 1024 * 1024
 const maintenanceRoutes = { 'POST /api/verify': 'verify', 'POST /api/repair': 'repair', 'POST /api/compact': 'compact' }
+const readOnlyPosts = new Set(['POST /api/find', 'POST /api/aggregate', 'POST /api/get-many'])
+const requestJobs = new WeakMap()
 const assets = {
 	'/': ['index.html', 'text/html; charset=utf-8'],
 	'/docs': ['docs.html', 'text/html; charset=utf-8'],
@@ -26,13 +29,35 @@ const assets = {
 	'/style.css': ['style.css', 'text/css; charset=utf-8']
 }
 
+function progress(job, phase, unit, completed, total = null) {
+	if (!job) return
+	job.phase = phase
+	job.updated_at = Date.now()
+	job.last_progress_at = job.updated_at
+	job.progress = { unit, completed, total }
+}
+
+async function* requestBytes(request, source = request) {
+	const job = requestJobs.get(request)
+	const declared = Number(request.headers['content-length'])
+	const total = Number.isSafeInteger(declared) && declared >= 0 ? declared : null
+	let received = 0
+	progress(job, 'receiving', 'bytes', received, total)
+	for await (const chunk of source) {
+		received += chunk.length
+		progress(job, 'receiving', 'bytes', received, total)
+		yield chunk
+	}
+	if (job) job.phase = 'processing'
+}
+
 async function body(request, limit = Infinity) {
 	const size = Number(request.headers['content-length'])
 	if (size > limit) throw new TapeDBError('request body is too large', 413)
 	const chunks = []
 	let received = 0
 	// Keep the connection open long enough to send a 413 after an oversized stream.
-	for await (const chunk of request.iterator({ destroyOnReturn: false })) {
+	for await (const chunk of requestBytes(request, request.iterator({ destroyOnReturn: false }))) {
 		received += chunk.length
 		if (received > limit) {
 			request.resume()
@@ -206,7 +231,16 @@ async function route(db, request, response, url) {
 			await pipeline(Readable.from(db.exportJSONL(collection, { where })), response)
 			return
 		}
-		case 'POST /api/import': return send(response, await db.importJSONL(collection, Readable.from([await body(request, IMPORT_LIMIT)])))
+		case 'POST /api/import': {
+			const job = requestJobs.get(request)
+			const data = await body(request, IMPORT_LIMIT)
+			progress(job, 'importing', 'records', 0)
+			const result = await db.importJSONL(collection, Readable.from([data]), { onProgress: count => {
+				progress(job, 'importing', 'records', count)
+				return yieldToRequests()
+			} })
+			return send(response, result)
+		}
 		case 'GET /api/files': return send(response, db.listFiles(get('directory') || '', { after: get('after'), limit: Math.max(1, Math.min(1000, Number(get('limit')) || 200)) }))
 		case 'GET /api/search-files': return send(response, db.searchFiles(get('query'), { directory: get('directory'), after: get('after') }))
 		case 'GET /api/file-preview': return send(response, filePreview(requireRow(db.openFile(get('path')))))
@@ -222,9 +256,16 @@ async function route(db, request, response, url) {
 		case 'POST /api/file': return send(response, db.putFile(get('path'), await body(request, db.availableFileDraftBytes(get('path')))), 201)
 		case 'PUT /api/file': {
 			const length = request.headers['content-length']
-			return send(response, await db.writeFile(get('path'), request, { size: length === undefined ? undefined : Number(length) }))
+			const result = await db.writeFile(get('path'), requestBytes(request), { size: length === undefined ? undefined : Number(length) })
+			progress(requestJobs.get(request), 'committed', 'files', result.files, result.files)
+			return send(response, result)
 		}
-		case 'POST /api/upload': return send(response, db.storeFiles(await upload(request)), 201)
+		case 'POST /api/upload': {
+			const files = await upload(request)
+			const result = db.storeFiles(files)
+			progress(requestJobs.get(request), 'committed', 'files', result.files, files.length)
+			return send(response, result, 201)
+		}
 		case 'POST /api/move-file': return send(response, db.moveFile(get('path'), (await jsonBody(request)).destination))
 		case 'DELETE /api/file': return send(response, db.removeFile(get('path')))
 		case 'GET /api/sqlite': return send(response, browseSQLite(db, get('path'), get('table'), get('offset')))
@@ -288,15 +329,16 @@ function libraryPath(root, relative, creating = false) {
 	return actual
 }
 
-function tapeLockStatus(file) {
+function tapeLockStatus(file, now) {
 	const lock = file + '.lock'
 	try {
 		const stat = fs.lstatSync(lock)
-		if (!stat.isFile() || stat.size > 32) return { state: 'unknown' }
+		const age_ms = Math.max(0, now - stat.mtimeMs)
+		if (!stat.isFile() || stat.size > 32) return { state: 'unknown', age_ms }
 		const pid = Number(fs.readFileSync(lock, 'utf8'))
-		if (!Number.isSafeInteger(pid) || pid < 1 || pid > 0x7fffffff) return { state: 'unknown' }
-		try { process.kill(pid, 0); return { state: 'live', pid } }
-		catch (error) { return { state: error.code === 'ESRCH' ? 'stale' : 'unknown', pid } }
+		if (!Number.isSafeInteger(pid) || pid < 1 || pid > 0x7fffffff) return { state: 'unknown', age_ms }
+		try { process.kill(pid, 0); return { state: 'live', pid, age_ms } }
+		catch (error) { return { state: error.code === 'ESRCH' ? 'stale' : 'unknown', pid, age_ms } }
 	} catch (error) { return error.code === 'ENOENT' ? null : { state: 'unknown' } }
 }
 
@@ -306,6 +348,12 @@ function maintenanceProgress(event) {
 	if (event.bytes !== undefined) return { unit: 'bytes', completed: event.bytes, total: event.total ?? null }
 	if (event.records !== undefined) return { unit: 'records', completed: event.records, total: event.total_records ?? null }
 	return null
+}
+
+function operationView(job) {
+	if (!job) return null
+	const measured = job.progress
+	return measured?.total > 0 ? { ...job, progress: { ...measured, percent: Math.floor(measured.completed * 100 / measured.total) } } : job
 }
 
 function makeServer(db, { library = db ? path.dirname(db.store.filePath) : process.cwd(), readOnly = db?.store.readOnly ?? false,
@@ -321,20 +369,70 @@ function makeServer(db, { library = db ? path.dirname(db.store.filePath) : proce
 	let lastMaintenance = null
 	let maintenanceTapeInfo
 	let serverClosed = false
-	const status = () => tape ? { ...tape.info(), attached: true, canCreate: !readOnly, mountId, name: path.basename(tape.store.filePath),
-		libraryPath: path.relative(root, tape.store.filePath).split(path.sep).join('/') } : { attached: false, readOnly: true, staged: 0 }
+	const queued = new Set()
+	let running = null
+	let lastRequest = null
+	let lastFailure = null
+	let lastSuccess = null
+	let cachedInfo
+	const status = () => {
+		if (!tape) return { attached: false, readOnly: true, staged: 0 }
+		const { store } = tape
+		if (cachedInfo?.index !== store.indexEntries)
+			cachedInfo = { index: store.indexEntries, description: store.describe() }
+		return { ...cachedInfo.description, attached: true, readOnly: store.readOnly, staged: tape.pending.size, stagedBytes: tape.pendingBytes,
+			canCreate: !readOnly, mountId, name: path.basename(store.filePath),
+			libraryPath: path.relative(root, store.filePath).split(path.sep).join('/') }
+	}
+	const finishRequest = (job, response, error, rejection) => {
+		const finished = Date.now()
+		job.updated_at = job.finished_at = finished
+		job.mount_id = mountId
+		if (error) {
+			const lockPath = tape && tape.store.filePath + '.lock'
+			const locked = error.code === 'EEXIST' && lockPath && [lockPath, lockPath + '.reap'].includes(error.path)
+			job.state = rejection || locked ? 'blocked' : 'failed'
+			job.error = {
+				code: rejection ?? (locked ? 'TAPE_LOCKED' : error.status ? 'REQUEST_REJECTED' : 'OPERATION_FAILED'),
+				http_status: response.headersSent ? response.statusCode : error.status || 500, message: String(error.message ?? error).slice(0, 1024)
+			}
+			lastFailure = job
+		} else {
+			job.state = 'completed'
+			if (readOnlyPosts.has(job.route)) return
+			lastSuccess = job
+		}
+		lastRequest = job
+	}
 	const maintenanceStatus = () => {
-		const lock = tape && !activeMaintenance ? tapeLockStatus(tape.store.filePath) : null
+		const now = Date.now()
+		const physicalLock = tape ? tapeLockStatus(tape.store.filePath, now) : null
+		const trackedLock = physicalLock?.pid === process.pid && tape?.store.writingFile && running?.route === 'PUT /api/file'
+		const lock = physicalLock && !activeMaintenance && !trackedLock
+			? { state: physicalLock.state, ...(physicalLock.pid !== undefined && { pid: physicalLock.pid }) } : null
 		const belongsToMount = mountId && (lastMaintenance?.mount_id === mountId || lastMaintenance?.opened_mount_id === mountId)
 		const last = belongsToMount || !mountId && lastMaintenance?.detached ? lastMaintenance : null
+		const recent = lastRequest?.mount_id === mountId ? lastRequest : null
+		const failure = lastFailure?.mount_id === mountId ? lastFailure : null
+		const success = lastSuccess?.mount_id === mountId ? lastSuccess : null
+		const next = queued.values().next().value
+		const activity = {
+			state: running ? 'running' : queued.size ? 'queued' : physicalLock && recent?.state !== 'blocked' ? 'unknown' : recent?.state ?? 'idle',
+			active: operationView(running), queue: { count: queued.size, next: next ? { ...next, blocked_by: running?.id ?? null } : null },
+			last: operationView(recent), last_failure: operationView(failure), last_success_at: success?.finished_at ?? null,
+			lock: physicalLock ? { ...physicalLock, pid: physicalLock.pid ?? null, age_ms: physicalLock.age_ms ?? null,
+				source: trackedLock ? 'server' : 'untracked', operation_id: trackedLock ? running.id : null } : null
+		}
 		return { state: activeMaintenance ? 'running' : lock ? 'unknown' : last?.state ?? 'idle',
-			server_id: serverId, sequence: ++statusSequence, mount_id: mountId, attached: Boolean(tape), observed_at: Date.now(), active: activeMaintenance, last, lock }
+			server_id: serverId, sequence: ++statusSequence, mount_id: mountId, attached: Boolean(tape), observed_at: now, active: activeMaintenance, last, lock, activity }
 	}
 	const server = http.createServer({ requestTimeout: 0, headersTimeout: 30000 }, async (request, response) => {
 		response.setHeader('X-Content-Type-Options', 'nosniff')
 		response.setHeader('Cache-Control', 'no-store')
 		response.setHeader('Content-Security-Policy', "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 		let rest = false
+		let job
+		let liveError
 		try {
 			const port = request.socket.localPort
 			const host = request.headers.host
@@ -414,13 +512,12 @@ function makeServer(db, { library = db ? path.dirname(db.store.filePath) : proce
 						const mounted = status()
 						if (released) store.close(false)
 						maintenanceTapeInfo = mounted
-						const started = Date.now()
-						activeMaintenance = { id: randomUUID(), operation, mount_id: mountId, tape: mounted.libraryPath,
-							started_at: started, updated_at: started, phase: 'starting', progress: null }
+						activeMaintenance = Object.assign(job, { operation, tape: mounted.libraryPath, phase: 'starting', progress: null })
 						const publish = event => { if (live && !response.destroyed) response.write(JSON.stringify(event) + '\n') }
 						const update = event => {
+							const now = Date.now()
 							Object.assign(activeMaintenance, { phase: event.phase, stage: event.stage ?? null, segment: event.segment ?? null,
-								total_segments: event.total_segments ?? null, updated_at: Date.now(), progress: maintenanceProgress(event) })
+								total_segments: event.total_segments ?? null, updated_at: now, last_progress_at: now, progress: maintenanceProgress(event) })
 							publish(event)
 						}
 						const finish = (state, details) => {
@@ -460,6 +557,7 @@ function makeServer(db, { library = db ? path.dirname(db.store.filePath) : proce
 							}
 							if (activeMaintenance) finish('failed', { error: error.message, detached: !tape })
 							if (!live) throw error
+							liveError = error
 							publish({ type: 'error', error: error.message })
 						} finally {
 							if (live) response.end()
@@ -474,11 +572,34 @@ function makeServer(db, { library = db ? path.dirname(db.store.filePath) : proce
 				if (['GET', 'HEAD', 'OPTIONS'].includes(request.method)) await action()
 				else {
 					if (!rest && request.headers['x-tapestore-request'] !== 'local') throw new TapeDBError('write requests require X-TapeStore-Request: local', 403)
+					const route = request.method + ' ' + url.pathname
+					const now = Date.now()
+					job = { id: randomUUID(), mount_id: mountId, route,
+						operation: route === 'PUT /api/file' ? 'upload' : rest ? 'rest' : url.pathname.slice(5),
+						collection: url.searchParams.get('collection')?.slice(0, 64) ?? null,
+						state: 'queued', phase: 'waiting', queued_at: now, started_at: null, updated_at: now, last_progress_at: null, progress: null }
+					requestJobs.set(request, job)
+					response.setHeader('X-TapeStore-Operation', job.id)
 					if (activeMaintenance) {
 						request.resume()
-						throw new TapeDBError('wait for tape maintenance to finish', 409)
+						const error = new TapeDBError('wait for tape maintenance to finish', 409)
+						job.blocked_by = activeMaintenance.id
+						finishRequest(job, response, error, 'MAINTENANCE_ACTIVE')
+						throw error
 					}
-					const work = writes.then(action)
+					queued.add(job)
+					const work = writes.then(async () => {
+						queued.delete(job)
+						running = job
+						Object.assign(job, { state: 'running', phase: 'processing', mount_id: mountId, started_at: Date.now(), updated_at: Date.now() })
+						try {
+							await action()
+							finishRequest(job, response, liveError)
+						} catch (error) {
+							finishRequest(job, response, error)
+							throw error
+						} finally { running = null }
+					})
 					writes = work.catch(() => {})
 					await work
 				}

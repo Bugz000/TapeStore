@@ -439,7 +439,7 @@ class TapeDB {
 		for (const { id, document } of this._documents(collection, { clauses: filters(where) })) yield JSON.stringify({ id, document }) + '\n'
 	}
 
-	async importJSONL(collection, input, { batchSize = 500 } = {}) {
+	async importJSONL(collection, input, { batchSize = 500, onProgress } = {}) {
 		if (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > 10000) throw invalid('batchSize must be between 1 and 10,000')
 		if (this.pending.size) throw new TapeDBError('flush or discard staged writes before importing', 409)
 		let batch = []
@@ -453,6 +453,7 @@ class TapeDB {
 			imported += batch.length
 			batch = []
 			buffered = 0
+			return onProgress?.(imported)
 		}
 		const lines = createInterface({ input, crlfDelay: Infinity })
 		try {
@@ -463,12 +464,12 @@ class TapeDB {
 				if (size > MAX_DOCUMENT) throw new TapeDBError('NDJSON line exceeds 8 MiB', 413)
 				const value = JSON.parse(line)
 				const operation = has(value, 'id') && has(value, 'document') ? { op: 'put', id: value.id, document: value.document } : { op: 'push', document: value }
-				if (buffered + size > MAX_PENDING) commit()
+				if (buffered + size > MAX_PENDING) await commit()
 				batch.push(operation)
 				buffered += size
-				if (batch.length >= batchSize) commit()
+				if (batch.length >= batchSize) await commit()
 			}
-			commit()
+			await commit()
 		} catch (error) {
 			this.discard()
 			throw new TapeDBError(`NDJSON line ${lineNumber}: ${error.message} (${imported} records already flushed)`, error.status || 400)
