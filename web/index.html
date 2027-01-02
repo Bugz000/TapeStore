@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101b1b">
   <title>TapeStore Workspace</title>
   <link rel="stylesheet" href="/style.css">
   <script src="/maintenance.js" defer></script>
@@ -10,9 +11,11 @@
   <script src="/app.js" defer></script>
 </head>
 <body class="workspace-shell">
+  <a class="skip-link" href="#workspace-main">Skip to workspace</a>
   <header class="topbar">
-    <a class="brand" href="/">Tape<span>Store</span></a>
-    <div class="tape-name" id="tape-name">Opening tape…</div>
+    <a class="brand" href="/" aria-label="TapeStore home">Tape<span>Store</span></a>
+    <div class="tape-name" id="tape-name" aria-label="Current tape" aria-live="polite">Opening tape…</div>
+    <span class="topbar-context">Archive workspace</span>
     <div class="session-tools">
       <span id="staged" aria-live="polite"></span>
       <button id="review" type="button" hidden>Review changes</button>
@@ -29,6 +32,10 @@
         <button type="button" data-view="maintenance" data-tape>Maintenance</button>
         <a href="/docs">Documentation</a>
       </nav>
+      <div class="workspace-intro" id="workspace-intro">
+        <span class="eyebrow">TapeStore</span>
+        <p id="workspace-intro-copy">A focused workspace for tables, files, and tape health.</p>
+      </div>
       <div class="collection-area" id="collection-area">
         <label for="collection">Table name</label>
         <form id="collection-form" class="inline">

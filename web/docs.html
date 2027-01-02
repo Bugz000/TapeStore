@@ -3,13 +3,19 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101b1b">
   <title>TapeStore Documentation</title>
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-  <header class="topbar"><a class="brand" href="/">Tape<span>Store</span></a><a class="file-button" href="/">Workspace</a><a class="file-button" href="/docs/anatomy">Anatomy of a tape</a></header>
-  <main class="docs">
-    <h1>TapeStore documentation</h1>
+  <a class="skip-link" href="#documentation">Skip to documentation</a>
+  <header class="topbar">
+    <a class="brand" href="/" aria-label="TapeStore home">Tape<span>Store</span></a>
+    <a class="file-button" href="/">Workspace</a>
+    <a class="file-button" href="/docs/anatomy">Anatomy of a tape</a>
+  </header>
+  <main class="docs" id="documentation">
+    <h1>Documentation</h1>
     <section><h2>Open and manage tapes</h2><p>Choose <strong>Open tape</strong> to browse your local tape library, load a <code>.tape</code> or <code>.bin</code> tape, or create a new one. Start with <code>node tape-web.js --library ./archives</code> to browse a folder without opening a tape first. Commit or discard staged changes before opening another tape or ejecting the current one.</p></section>
     <section><h2>Browse and edit tables</h2><p>Open a TapeStore table from the sidebar or type its name. Find records by ID prefix, use JSON filters or sorting, and select a record to edit it. <strong>Save record</strong> creates an ID if the field is empty. <strong>Merge fields</strong> updates only the fields in your JSON. <strong>Delete record</strong> commits a deletion for that ID immediately.</p><p>Use <strong>Batch edits</strong> to stage several changes together. Review them in the top bar and commit or discard them. Ordinary saves and deletions leave unrelated staged changes alone. NDJSON import commits batches and export honors the active JSON filter.</p><pre>{"where":[{"field":"score","op":"gte","value":5}],"sort":{"field":"score","direction":"desc"}}</pre></section>
     <section><h2>Browse archive files</h2><p>The Files page browses virtual directories and searches by filename or path. Select a file to see text, a supported image or media preview, or a small hex preview. Download retrieves the original bytes. Use <strong>Move or rename</strong> to change a file’s path and <strong>Delete file</strong> to remove it immediately.</p><p>Select more files or folders while an upload runs. Each selection queues in order and keeps the tape and destination directory you chose for it. The Uploads panel tracks bytes sent and files committed to tape. Folder uploads preserve relative paths, and the queue continues if a job fails.</p><p>HTML and SVG source appear as text. Use <code>tape-cli.js pack</code> or <code>extract</code> for whole directory trees and empty directories.</p></section>
