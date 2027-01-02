@@ -13,7 +13,7 @@ const { postgrest } = require('./tape-postgrest')
 const { TapeStore } = require('./tape-store')
 const { browseSQLite, editSQLite } = require('./tape-sqlite')
 const { runMaintenance } = require('./tape-maintenance-worker')
-const { makeLiveLog, logRoute, requestId, traceBody, traceEvent, traceResponse } = require('./tape-live-log')
+const { makeLiveLog, logRoute, readSummary, requestId, traceBody, traceEvent, traceResponse } = require('./tape-live-log')
 
 const EDIT_LIMIT = 12 * 1024 * 1024
 const IMPORT_LIMIT = 32 * 1024 * 1024
@@ -377,9 +377,13 @@ function makeServer(db, { library = db ? path.dirname(db.store.filePath) : proce
 	const root = fs.realpathSync(library)
 	const observe = opened => {
 		if (!opened) return opened
-		const name = path.basename(opened.store.filePath)
-		opened.store.options = { ...opened.store.options,
-			activity: (event, details, level) => traceEvent('tape', event, { tape: name, ...details }, level) }
+		const { store } = opened
+		const name = path.basename(store.filePath)
+		const diagnostics = {
+			activity: (event, details, level) => traceEvent('tape', event, { tape: name, ...details }, level),
+			readSummary: () => readSummary(name)
+		}
+		for (const part of [store, ...(store.segments ?? [])]) part.options = { ...part.options, ...diagnostics }
 		return opened
 	}
 	let tape = observe(db)

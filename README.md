@@ -306,6 +306,8 @@ Closing a tab leaves a server maintenance job running. A fresh server runtime st
 
 The live log captures requests served by this process, including workspace assets, HTTP API calls, and PostgreSQL-style HTTP calls to `/rest/v1/`. The `X-TapeStore-Request-Id` response header also appears on related tape and maintenance events. For writes the existing `X-TapeStore-Operation` header uses the same ID. Tape events include staged records, codecs, index packing, offsets, written row and cell counts, syncs, and rollback. Large writes report batches with measured counters and byte offsets. Maintenance jobs report their worker phases.
 
+Expand **Read summary** to see index lookups and ordered seeks, decoded records, cache hits and misses, chunk reads, and any parity reconstruction during a request. File I/O counters cover the tape read windows and row fallback reads, with a sample of their byte offsets. Read timing measures the file calls and includes any benefit from the host's filesystem cache. Each request gets one summary, even when it scans many records.
+
 There are **2,048 recent events** in memory. The feed reports expired events if a reader falls behind. Request previews capture up to 8 KiB, with multipart paths and sizes listed separately and binary bodies shown as a 64-byte hex sample. JSON previews redact credential-like field names, and the request header list excludes credentials. The log can still contain local data from payloads. Use the NDJSON and file tools when you need complete contents. The feed covers PostgreSQL-style traffic handled over HTTP. Native PostgreSQL connections and operations run by separate CLI processes are outside this server's feed.
 
 #### HTTP activity and write queue

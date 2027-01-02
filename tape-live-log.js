@@ -69,6 +69,12 @@ function makeLiveLog(serverId) {
 			protocol: 'HTTP/' + request.httpVersion, query: params, headers })
 		function complete(aborted) {
 			const status = response.headersSent ? response.statusCode : null
+			const reads = context.readSummary
+			if (reads) {
+				reads.file_io.read_ms = Number(reads.file_io.read_ms.toFixed(3))
+				reads.page_cache.load_ms = Number(reads.page_cache.load_ms.toFixed(3))
+				add(context, 'tape', 'Read summary', reads)
+			}
 			add(context, source, aborted ? 'Connection closed early' : 'Response sent',
 				{ status, duration_ms: Math.round(performance.now() - started), bytes: context.responseBytes ?? response.getHeader('Content-Length') ?? null },
 				aborted || status >= 500 ? 'error' : status >= 400 ? 'warning' : 'info')
@@ -94,6 +100,18 @@ function traceResponse(bytes, data) {
 }
 
 function requestId() { return requestLog.getStore()?.id }
+
+function readSummary(tape) {
+	const context = requestLog.getStore()
+	if (!context) return
+	return context.readSummary ??= {
+		tape, index: { lookups: 0, hits: 0, ordered_seeks: 0 }, records: 0, decoded_record_bytes: 0,
+		logical_reads: 0, logical_bytes: 0, file_chunks: 0,
+		page_cache: { hits: 0, misses: 0, load_ms: 0 }, group_cache: { hits: 0, misses: 0 },
+		window_cache: { hits: 0, misses: 0, read_ahead_hits: 0 }, block_cache: { hits: 0, misses: 0 },
+		file_io: { reads: 0, bytes: 0, read_ms: 0, sample: [] }, recovered_groups: 0, recovered_cells: 0
+	}
+}
 
 function bodyPreview(bytes, contentType, complete, ndjson) {
 	if (/^multipart\//i.test(contentType)) return { preview: 'See multipart file details' }
@@ -147,4 +165,4 @@ function traceBody(request, total) {
 	}
 }
 
-module.exports = { makeLiveLog, logRoute, requestId, traceBody, traceEvent, traceResponse }
+module.exports = { makeLiveLog, logRoute, readSummary, requestId, traceBody, traceEvent, traceResponse }

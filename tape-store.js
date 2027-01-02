@@ -2244,12 +2244,15 @@ class TapeStore {
 	}
 
 	_loadWindow(first) {
+		const reads = this.options.readSummary?.()
 		const cached = this.windows.get(first)
 		if (cached) {
+			if (reads) reads.window_cache.hits++
 			this.windows.delete(first)
 			this.windows.set(first, cached)
 			return cached
 		}
+		if (reads) reads.window_cache.misses++
 		const count = Math.min(WINDOW_GROUPS, this.info.groupCount - first)
 		const rowCount = count * PARITY_SHARDS
 		const sequence = first * PARITY_SHARDS
@@ -2259,10 +2262,13 @@ class TapeStore {
 		let data = null
 		if (start >= 0 && end === start + (rowCount - 1) * rowBytes) {
 			const length = rowCount * rowBytes
-			if (this.openReadAhead) data = this.openReadAhead.subarray(start, start + length)
+			if (this.openReadAhead) {
+				if (reads) reads.window_cache.read_ahead_hits++
+				data = this.openReadAhead.subarray(start, start + length)
+			}
 			else {
 				const buffer = Buffer.allocUnsafe(length)
-				if (readInto(this.fd, buffer, length, start) === length) data = buffer
+				if (this._readTapeBytes(buffer, length, start, reads) === length) data = buffer
 			}
 		}
 		const window = { count, sequence, data }
@@ -2271,7 +2277,20 @@ class TapeStore {
 		return window
 	}
 
+	_readTapeBytes(buffer, length, offset, reads) {
+		if (!reads) return readInto(this.fd, buffer, length, offset)
+		const start = performance.now()
+		const count = readInto(this.fd, buffer, length, offset)
+		const { file_io: io } = reads
+		io.reads++
+		io.bytes += count
+		io.read_ms += performance.now() - start
+		if (io.sample.length < 8) io.sample.push({ offset, bytes: count })
+		return count
+	}
+
 	_readGroup(group, report, checkParity = false, repair, trace = false) {
+		const reads = this.options.readSummary?.()
 		const { redundant, groupCount, groupBytes } = this.info
 		const cellsPerRow = redundant ? 2 : 3
 		const physical = physicalGroup(group, groupCount)
@@ -2290,7 +2309,7 @@ class TapeStore {
 			const local = (sequence - window.sequence) * rowBytes
 			const location = this._rowOffset(sequence)
 			let row = window.data && TapeStore._parseRow(window.data.subarray(local, local + rowBytes), 0, checkParity)
-			if ((!row || row.rowSequence !== sequence) && location >= 0 && readInto(this.fd, buffer, buffer.length, location) === buffer.length) {
+			if ((!row || row.rowSequence !== sequence) && location >= 0 && this._readTapeBytes(buffer, buffer.length, location, reads) === buffer.length) {
 				row = TapeStore._parseRow(buffer, 0, checkParity)
 			}
 			if (!row || row.rowSequence !== sequence || !this._sameSegment(row)) {
@@ -2323,7 +2342,13 @@ class TapeStore {
 		}
 		if (bad.length && !checkParity) return this._readGroup(group, report, true)
 		const parityUsed = trace && bad.length ? [] : undefined
-		if (bad.length && !repairGroup(group, shards, bad, report, parityUsed)) throw unreadableGroup(report.error)
+		if (bad.length) {
+			if (!repairGroup(group, shards, bad, report, parityUsed)) throw unreadableGroup(report.error)
+			if (reads) {
+				reads.recovered_groups++
+				reads.recovered_cells += bad.length
+			}
+		}
 		repair?.(shards, bad, parityUsed)
 		return Buffer.concat(redundant ? shards.slice(0, DATA_SHARDS) : shards, groupBytes)
 	}
@@ -2332,6 +2357,11 @@ class TapeStore {
 		const end = offset + length
 		const { groupBytes } = this.info
 		if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length) || offset < 0 || length < 0 || end > this.info.sourceLength) throw new Error('tape source range is out of bounds')
+		const reads = this.options.readSummary?.()
+		if (reads) {
+			reads.logical_reads++
+			reads.logical_bytes += length
+		}
 		const output = Buffer.allocUnsafe(length)
 		const cache = this.groupCache ??= new Map()
 		const report = { damaged_cells: 0, repaired_groups: 0, unrecoverable_groups: 0 }
@@ -2339,6 +2369,7 @@ class TapeStore {
 			const group = Math.floor(position / groupBytes)
 			const withinGroup = position % groupBytes
 			let data = cache.get(group)
+			if (reads) reads.group_cache[data ? 'hits' : 'misses']++
 			if (!data) {
 				data = this._readGroup(group, report)
 				cache.set(group, data)
@@ -2490,10 +2521,18 @@ class TapeStore {
 	}
 
 	_find(key) {
-		return this.records ? this.records.get(key) || null : null
+		const item = this.records?.get(key) ?? null
+		const reads = this.options.readSummary?.()
+		if (reads) {
+			reads.index.lookups++
+			if (item) reads.index.hits++
+		}
+		return item
 	}
 
 	_lowerBound(key) {
+		const reads = this.options.readSummary?.()
+		if (reads) reads.index.ordered_seeks++
 		let first = 0
 		let end = this.indexEntries.length
 		while (first < end) {
@@ -2555,12 +2594,15 @@ class TapeStore {
 		if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length < 1 || length > DEDUPE_BLOCK_BYTES || offset + length > this.info.indexOffset)
 			throw new Error('deduplicated record block is out of bounds')
 		const key = String(offset) + ':' + length
+		const reads = this.options.readSummary?.()
 		if (this.blockCache.has(key)) {
+			if (reads) reads.block_cache.hits++
 			const cached = this.blockCache.get(key)
 			this.blockCache.delete(key)
 			this.blockCache.set(key, cached)
 			return cached
 		}
+		if (reads) reads.block_cache.misses++
 		const value = this._readRange(offset, length)
 		this._cacheDedupeBlock(offset, value)
 		return value
@@ -2572,13 +2614,20 @@ class TapeStore {
 		const meta = this._find(key)
 		if (!meta || meta.kind !== 'record') return null
 		if (this.segments) return this.segments[meta.segment]._getRecord(key)
+		let decoded
 		if (meta.pageOffset !== undefined) {
 			const { frame, headerBytes, record } = this._getPageFrame(meta)
-			if (record) return this._readDirectoryRecord(record, meta)
-			return this._decodeFrame(frame, meta, headerBytes)
+			decoded = record ? this._readDirectoryRecord(record, meta) : this._decodeFrame(frame, meta, headerBytes)
+		} else {
+			const frame = this._readRange(meta.frameOffset, meta.frameLength)
+			decoded = this._decodeFrame(frame, meta)
 		}
-		const frame = this._readRange(meta.frameOffset, meta.frameLength)
-		return this._decodeFrame(frame, meta)
+		const reads = this.options.readSummary?.()
+		if (reads) {
+			reads.records++
+			reads.decoded_record_bytes += decoded.rawLength
+		}
+		return decoded
 	}
 
 	_fileManifest(record) {
@@ -2605,6 +2654,8 @@ class TapeStore {
 			const chunk = part._getRecord(key)
 			const size = Math.min(manifest.chunkBytes, manifest.size - index * manifest.chunkBytes)
 			if (chunk.rawLength !== size || chunk.payloadSha256 !== manifest.digests[index]) throw new Error('file chunk ' + index + ' failed verification')
+			const reads = this.options.readSummary?.()
+			if (reads) reads.file_chunks++
 			return chunk.data
 		} finally {
 			// A streaming scan should not retain a read window for every chunk's segment.
@@ -2760,9 +2811,17 @@ class TapeStore {
 	}
 
 	_cachedPage(offset, length) {
+		const reads = this.options.readSummary?.()
 		let page = this.pageCache.get(offset)
-		if (page) this.pageCache.delete(offset)
-		else page = this._readPage(offset, length)
+		if (page) {
+			if (reads) reads.page_cache.hits++
+			this.pageCache.delete(offset)
+		} else {
+			const start = reads && performance.now()
+			if (reads) reads.page_cache.misses++
+			page = this._readPage(offset, length)
+			if (reads) reads.page_cache.load_ms += performance.now() - start
+		}
 		this.pageCache.set(offset, page)
 		if (this.pageCache.size > this.pageCacheLimit) this.pageCache.delete(this.pageCache.keys().next().value)
 		return page

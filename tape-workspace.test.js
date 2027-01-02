@@ -621,6 +621,42 @@ test('the live log correlates PostgREST payloads with physical writes and mainte
 	assert.equal((await call('/live-log.js')).headers.get('content-type'), 'text/javascript; charset=utf-8')
 })
 
+test('the live log distinguishes cold tape reads from warm page cache hits', async context => {
+	const { call, db } = await workspace(context, { prefetchPages: false })
+	db.batch('notes', Array.from({ length: 20 }, (_, index) => ({
+		op: 'put', id: 'item-' + String(index).padStart(2, '0'),
+		document: { status: 'ready', label: 'An archive entry with shared structure', value: index }
+	})))
+	db.flush()
+	const item = db.store.indexEntries.find(entry => entry.path.startsWith('@tapedb/notes/'))
+	assert.ok(item && item.pageOffset !== undefined)
+	const part = db.store.segments?.[item.segment] ?? db.store
+	part.windows.clear()
+	part.groupCache?.clear()
+	part.pageCache.clear()
+
+	async function search() {
+		return call('/api/find?collection=notes', { method: 'POST', json: { limit: 3 } })
+	}
+	const cold = await search()
+	const warm = await search()
+	assert.deepEqual(warm.result, cold.result)
+	const { events } = (await call('/api/maintenance/log')).result
+	const summary = response => events.find(event =>
+		event.request_id === response.headers.get('X-TapeStore-Request-Id') && event.event === 'Read summary').details
+	const coldRead = summary(cold)
+	const warmRead = summary(warm)
+	assert.ok(coldRead.index.ordered_seeks > 0)
+	assert.ok(coldRead.records >= cold.result.results.length)
+	assert.equal(coldRead.page_cache.misses, 1)
+	assert.ok(coldRead.file_io.reads > 0)
+	assert.ok(coldRead.file_io.bytes > 0)
+	assert.ok(coldRead.file_io.sample.every(range => range.offset >= 0 && range.bytes > 0))
+	assert.equal(warmRead.records, coldRead.records)
+	assert.equal(warmRead.page_cache.hits, warmRead.records)
+	assert.equal(warmRead.file_io.reads, 0)
+})
+
 test('archived SQLite supports verified row updates and rejects stale revisions', async context => {
 	const { DatabaseSync } = require('node:sqlite')
 	const { call, directory, db } = await workspace(context)
