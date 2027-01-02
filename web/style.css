@@ -60,7 +60,6 @@ button:disabled, .file-button:has(input:disabled) { opacity: .48; cursor: not-al
 }
 .brand { display: inline-flex; align-items: baseline; gap: .22rem; color: var(--ink); font-size: 1.1rem; font-weight: 850; letter-spacing: -.055em; text-decoration: none; }
 .brand span { color: var(--accent); }
-.brand small { color: var(--green); font: 650 .58rem/1 ui-monospace, monospace; letter-spacing: .08em; text-transform: uppercase; }
 .tape-name, .session-tools span { font: .78rem ui-monospace, monospace; color: var(--muted); }
 .tape-name { min-width: 0; overflow-wrap: anywhere; }
 .topbar-context { color: #79928d; font-size: .72rem; letter-spacing: .02em; }
