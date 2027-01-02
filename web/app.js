@@ -79,6 +79,7 @@ function fileSize(bytes) {
 	return (bytes / 1024 ** exponent).toLocaleString(undefined, { maximumFractionDigits: 1 }) + ' ' + ['B', 'KiB', 'MiB', 'GiB'][exponent]
 }
 const maintenanceView = makeMaintenanceView(element, fileSize, jumpToTrace)
+const operationLog = makeOperationLog(request)
 const archiveDirectory = () => $('directory').value.replace(/\\/g, '/').replace(/\/+$/, '')
 let uploadsNeedRefresh = false
 const uploadQueue = makeUploadQueue({
@@ -1013,6 +1014,7 @@ async function showView(view, refreshed = false) {
 		else button.removeAttribute('aria-current')
 	}
 	for (const panel of document.querySelectorAll('.view')) panel.hidden = panel.id !== view
+	operationLog.show(view === 'maintenance')
 	if (maintenanceActive() && view !== 'library') {
 		renderTapeStatus(state.maintenance)
 		return

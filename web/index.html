@@ -7,6 +7,7 @@
   <title>TapeStore Workspace</title>
   <link rel="stylesheet" href="/style.css">
   <script src="/maintenance.js" defer></script>
+  <script src="/live-log.js" defer></script>
   <script src="/uploads.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
@@ -147,6 +148,27 @@
       <section id="maintenance" class="view" aria-labelledby="maintenance-title" hidden>
         <div class="view-head"><h1 id="maintenance-title">Maintenance</h1><div class="inline wrap"><button id="verify" type="button">Verify tape</button><button id="repair" type="button">Repair tape</button><button id="compact" class="primary" type="button">Compact tape</button></div></div>
         <div id="metrics" class="metrics"></div>
+        <article class="panel" id="operation-log" aria-labelledby="operation-log-title">
+          <div class="inline between">
+            <h2 id="operation-log-title">Live log</h2>
+            <span id="operation-log-status" class="empty" role="status">Connecting…</span>
+          </div>
+          <div class="inline wrap log-controls">
+            <label>Search log<input id="log-search" type="search" placeholder="Endpoint, request ID, or text"></label>
+            <label>Traffic<select id="log-source">
+              <option value="">All traffic</option><option value="http">HTTP API</option><option value="web">Web assets</option>
+              <option value="postgrest">PostgREST</option><option value="tape">Tape reads and writes</option>
+              <option value="maintenance">Maintenance</option><option value="system">Server</option><option value="errors">Warnings and errors</option>
+            </select></label>
+            <label class="check"><input id="log-payloads" type="checkbox" checked> Expand request payloads</label>
+            <label class="check"><input id="log-polls" type="checkbox"> Hide polling</label>
+            <label class="check"><input id="log-scroll" type="checkbox" checked> Scroll to newest</label>
+            <button id="log-pause" type="button">Pause</button>
+          </div>
+          <div id="operation-log-scroll" class="log-scroll" tabindex="0" aria-label="Live operation entries">
+            <ol id="operation-log-entries"></ol>
+          </div>
+        </article>
         <form id="upgrade-binary" class="panel">
           <h2>Binary recovery copy</h2>
           <p id="upgrade-help" class="empty"></p>

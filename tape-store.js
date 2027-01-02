@@ -3359,7 +3359,9 @@ class TapeStore {
 	}
 
 	_withWriteLock(action, allowRecovery = false) {
+		this.options.activity?.('Acquiring write lock', { generation: Number(this.generation) })
 		return tapeLock(this.filePath, () => {
+			this.options.activity?.('Write lock acquired', { generation: Number(this.generation) })
 			this._checkWriteSnapshot(allowRecovery)
 			return action()
 		})
@@ -3373,6 +3375,8 @@ class TapeStore {
 		return this._withWriteLock(() => {
 			const pending = [...this.pending.values()]
 			const records = skipIdenticalFiles ? pending.filter(record => !this._matchesFileContents(record)) : pending
+			this.options.activity?.('Commit prepared', { staged_records: pending.length, changed_records: records.length,
+				identical_files: pending.length - records.length })
 			if (records.length) return this._appendLocked(records)
 			this.pending.clear()
 			return { generation: Number(this.generation), changed: 0, appended_bytes: 0, tape_bytes: this.openSize }
@@ -3408,6 +3412,8 @@ class TapeStore {
 		const start = this.openSize ?? 0
 		const part = this._appendSegment(this._retireFileChunks(records), start, this.generation)
 		this._publishSegments([part])
+		this.options.activity?.('Index published', { generation: Number(this.generation), segments_written: 1,
+			changed_records: changed, tape_bytes: this.openSize })
 		return { generation: Number(this.generation), changed, appended_bytes: part.end - start, tape_bytes: this.openSize }
 	}
 
@@ -3415,9 +3421,24 @@ class TapeStore {
 		records.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0)
 		const temp = this.filePath + '.append-' + crypto.randomUUID() + '.tmp'
 		const segmentId = (Number(generation) + 1) & 0xffff
+		const pack = { ...this.options, ...options, deduplicateRecords: false, deltaRecords: false,
+			extraDirectories: [], segmentId, redundancy: this._redundant() }
+		const activity = this.options.activity
+		if (activity) {
+			const progress = pack.progress
+			activity('Packing segment', { segment_id: segmentId, destination_offset: start, records: records.length,
+				paths: records.slice(0, 16).map(record => record.path), compression: pack.compressionMethod ?? 'brotli',
+				redundant: pack.redundancy })
+			pack.progress = event => {
+				progress?.(event)
+				if (event.groups === undefined) activity('Records packed', { segment_id: segmentId, ...event })
+				else activity('Candidate rows encoded', { segment_id: segmentId, phase: event.phase, groups: event.groups,
+					total_groups: event.total_groups, rows_encoded: event.groups * PARITY_SHARDS })
+			}
+		}
 		try {
-			const result = TapeStore._writeTape(temp, records, { ...this.options, ...options, deduplicateRecords: false, deltaRecords: false,
-				extraDirectories: [], segmentId, redundancy: this._redundant() }, this.rowLayout)
+			const result = TapeStore._writeTape(temp, records, pack, this.rowLayout)
+			activity?.('Segment packed', { segment_id: segmentId, destination_offset: start, ...result })
 			checkTapeSize(this.options, start + result.tape_bytes)
 			const input = fs.openSync(temp, 'r')
 			try {
@@ -3426,14 +3447,24 @@ class TapeStore {
 					const read = fs.readSync(input, buffer, 0, buffer.length, offset)
 					if (!read) throw new Error('staged tape is truncated')
 					writeAll(this.fd, buffer.subarray(0, read), start + offset)
+					if (activity) {
+						const rows = Math.floor((offset + read) / result.row_bytes)
+						activity('Writing tape rows', { segment_id: segmentId, byte_offset: start + offset, bytes_written: read,
+							segment_bytes_written: offset + read, segment_bytes: result.tape_bytes, rows_written: rows,
+							rows_total: result.rows, cells_written: rows * 3,
+							parity_cells_written: result.redundancy === 'none' ? 0 : rows })
+					}
 					offset += read
 				}
 				fs.fsyncSync(this.fd)
+				activity?.('Tape rows synced to disk', { segment_id: segmentId, byte_offset: start, bytes: result.tape_bytes,
+					rows: result.rows, cells: result.rows * 3 })
 				return this._readAppendedSegment(start, start + result.tape_bytes)
 			} catch (error) {
 				fs.ftruncateSync(this.fd, start)
 				fs.fsyncSync(this.fd)
 				this.openMtime = fs.fstatSync(this.fd).mtimeMs
+				activity?.('Segment write rolled back', { segment_id: segmentId, restored_bytes: start, message: error.message }, 'error')
 				throw error
 			} finally { fs.closeSync(input) }
 		} finally { fs.rmSync(temp, { force: true }) }
@@ -3464,7 +3495,10 @@ class TapeStore {
 			size !== undefined && (!Number.isSafeInteger(size) || size < 0)) throw new Error('invalid streaming file size')
 		if (Buffer.byteLength(key) > 65535 || typeof contentType !== 'string' || Buffer.byteLength(contentType) > 65535)
 			throw new Error('record metadata field is too long')
+		const activity = this.options.activity
+		activity?.('Acquiring streaming write lock', { path: key, expected_bytes: size ?? null, chunk_bytes: chunkBytes, content_type: contentType })
 		const release = acquireTapeLock(this.filePath)
+		activity?.('Streaming write lock acquired', { path: key })
 		this.writingFile = true
 		const start = this.openSize ?? 0
 		let started = false
@@ -3503,6 +3537,7 @@ class TapeStore {
 				if (first) {
 					beginFileWrite(this.filePath, this.fd, start)
 					journal = true
+					activity?.('Upload rollback journal synced', { path: key, byte_offset: start })
 					appendChunk(first)
 					first = null
 				}
@@ -3519,6 +3554,8 @@ class TapeStore {
 			publishing = true
 			this._publishSegments(parts)
 			if (journal) fs.unlinkSync(fileWriteJournal(this.filePath))
+			activity?.('File and indexes published', { path: key, bytes, chunks: digests.length, segments_written: parts.length,
+				generation: Number(this.generation), tape_bytes: this.openSize })
 			return { generation: Number(this.generation), changed: 1, appended_bytes: this.openSize - start,
 				tape_bytes: this.openSize, raw_bytes: bytes, chunked: digests.length > 0 }
 		} catch (error) {
@@ -3533,6 +3570,7 @@ class TapeStore {
 		} finally {
 			this.writingFile = false
 			release()
+			activity?.('Streaming write lock released', { path: key })
 		}
 	}
 

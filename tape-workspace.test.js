@@ -579,6 +579,48 @@ test('batch, NDJSON and PostgREST workflows share the committed table', async co
 	await call('/api/document' + query + '&id=rest', { status: 404 })
 })
 
+test('the live log correlates PostgREST payloads with physical writes and maintenance', async context => {
+	const { call } = await workspace(context)
+	const logRoute = '/api/maintenance/log'
+	const start = (await call(logRoute)).result
+	const restored = await call('/rest/v1/notes', {
+		method: 'POST', status: 201, json: { id: 'log-example', title: 'Observable write', password: 'hidden-body-value' },
+		headers: { Prefer: 'return=representation', Authorization: 'Bearer hidden-header-value', Cookie: 'hidden-cookie-value' }
+	})
+	const requestId = restored.headers.get('X-TapeStore-Request-Id')
+	assert.ok(requestId)
+	assert.equal(restored.headers.get('X-TapeStore-Operation'), requestId)
+
+	const verified = await call('/api/verify', { method: 'POST' })
+	const feed = (await call(logRoute + '?after=' + start.cursor + '&server=' + start.server_id)).result
+	const writes = feed.events.filter(event => event.request_id === requestId)
+	const expected = ['Request received', 'Request queued', 'Request started', 'Request payload', 'Packing segment',
+		'Candidate rows encoded', 'Segment packed', 'Writing tape rows', 'Tape rows synced to disk', 'Index published', 'Response sent']
+	for (let i = 0, previous = -1; i < expected.length; i++) {
+		const index = writes.findIndex(event => event.event === expected[i])
+		assert.ok(index > previous, 'missing or out of order: ' + expected[i])
+		previous = index
+	}
+	assert.equal(writes[0].source, 'postgrest')
+	assert.equal(writes[0].route, 'POST /rest/v1/notes')
+	assert.equal(writes[0].details.address, '127.0.0.1')
+	const payload = writes.find(event => event.event === 'Request payload')
+	assert.equal(payload.details.body.title, 'Observable write')
+	assert.equal(payload.details.body.password, '[redacted]')
+	assert.doesNotMatch(JSON.stringify(feed), /hidden-(?:body|header|cookie)-value/)
+	const announced = writes.find(event => event.event === 'Writing tape rows')
+	assert.ok(announced.details.rows_written >= 16)
+	assert.equal(announced.details.cells_written, announced.details.rows_written * 3)
+	assert.equal(announced.details.parity_cells_written, announced.details.rows_written)
+
+	const phases = feed.events.filter(event => event.request_id === verified.headers.get('X-TapeStore-Request-Id') && event.source === 'maintenance')
+	assert.ok(phases.some(event => event.event === 'Maintenance started'))
+	assert.ok(phases.some(event => event.event === 'verify-parity'))
+	assert.ok(phases.some(event => event.event === 'Maintenance completed'))
+	assert.deepEqual((await call(logRoute + '?after=' + feed.cursor)).result.events, [])
+	assert.equal((await call('/live-log.js')).headers.get('content-type'), 'text/javascript; charset=utf-8')
+})
+
 test('archived SQLite supports verified row updates and rejects stale revisions', async context => {
 	const { DatabaseSync } = require('node:sqlite')
 	const { call, directory, db } = await workspace(context)

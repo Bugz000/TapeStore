@@ -13,6 +13,7 @@ const { postgrest } = require('./tape-postgrest')
 const { TapeStore } = require('./tape-store')
 const { browseSQLite, editSQLite } = require('./tape-sqlite')
 const { runMaintenance } = require('./tape-maintenance-worker')
+const { makeLiveLog, logRoute, requestId, traceBody, traceEvent, traceResponse } = require('./tape-live-log')
 
 const EDIT_LIMIT = 12 * 1024 * 1024
 const IMPORT_LIMIT = 32 * 1024 * 1024
@@ -25,6 +26,7 @@ const assets = {
 	'/docs/anatomy': ['anatomy.html', 'text/html; charset=utf-8'],
 	'/app.js': ['app.js', 'text/javascript; charset=utf-8'],
 	'/maintenance.js': ['maintenance.js', 'text/javascript; charset=utf-8'],
+	'/live-log.js': ['live-log.js', 'text/javascript; charset=utf-8'],
 	'/uploads.js': ['uploads.js', 'text/javascript; charset=utf-8'],
 	'/style.css': ['style.css', 'text/css; charset=utf-8']
 }
@@ -41,14 +43,22 @@ async function* requestBytes(request, source = request) {
 	const job = requestJobs.get(request)
 	const declared = Number(request.headers['content-length'])
 	const total = Number.isSafeInteger(declared) && declared >= 0 ? declared : null
+	const trace = traceBody(request, total)
 	let received = 0
+	let complete = false
 	progress(job, 'receiving', 'bytes', received, total)
-	for await (const chunk of source) {
-		received += chunk.length
-		progress(job, 'receiving', 'bytes', received, total)
-		yield chunk
+	try {
+		for await (const chunk of source) {
+			received += chunk.length
+			trace?.chunk(chunk)
+			progress(job, 'receiving', 'bytes', received, total)
+			yield chunk
+		}
+		complete = true
+		if (job) job.phase = 'processing'
+	} finally {
+		trace?.finish(complete)
 	}
-	if (job) job.phase = 'processing'
 }
 
 async function body(request, limit = Infinity) {
@@ -76,8 +86,10 @@ async function jsonBody(request) {
 }
 
 function send(response, data, status = 200) {
+	const payload = JSON.stringify(data)
+	if (payload !== undefined) traceResponse(Buffer.byteLength(payload), data)
 	response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' })
-	response.end(JSON.stringify(data))
+	response.end(payload)
 }
 
 function requireRow(row) {
@@ -129,6 +141,7 @@ async function sendFile(request, response, file, type, download = false) {
 	if (download) response.setHeader('Content-Disposition', downloadDisposition(path.posix.basename(file.path)))
 	response.writeHead(range ? 206 : 200, { 'Content-Type': type, 'Content-Length': end - start })
 	if (head) return response.end()
+	traceEvent('tape', 'Reading file bytes', { path: file.path, start, end, bytes: end - start, size, ranged: Boolean(range) })
 	if (data) return response.end(data.subarray(start, end))
 	await pipeline(Readable.from(file.read(start, end)), response)
 }
@@ -180,6 +193,8 @@ async function upload(request) {
 	} catch { throw new TapeDBError('invalid multipart upload', 400) }
 	const files = form.getAll('files')
 	if (!Array.isArray(paths) || paths.length !== files.length || !files.length) throw new TapeDBError('upload requires files and matching paths', 400)
+	traceEvent('http', 'Multipart files', { files: files.length, parts: files.slice(0, 32).map((file, i) =>
+		({ path: paths[i], name: file.name, bytes: file.size, content_type: file.type })), omitted_parts: Math.max(0, files.length - 32) })
 	return Promise.all(files.map(async (file, i) => {
 		if (!(file instanceof File)) throw new TapeDBError('upload part is not a file', 400)
 		return { path: paths[i], data: Buffer.from(await file.arrayBuffer()) }
@@ -237,6 +252,7 @@ async function route(db, request, response, url) {
 			progress(job, 'importing', 'records', 0)
 			const result = await db.importJSONL(collection, Readable.from([data]), { onProgress: count => {
 				progress(job, 'importing', 'records', count)
+				traceEvent('tape', 'NDJSON batch committed', { collection, records_committed: count })
 				return yieldToRequests()
 			} })
 			return send(response, result)
@@ -359,11 +375,19 @@ function operationView(job) {
 function makeServer(db, { library = db ? path.dirname(db.store.filePath) : process.cwd(), readOnly = db?.store.readOnly ?? false,
 	maintenanceRunner = runMaintenance } = {}) {
 	const root = fs.realpathSync(library)
-	let tape = db
+	const observe = opened => {
+		if (!opened) return opened
+		const name = path.basename(opened.store.filePath)
+		opened.store.options = { ...opened.store.options,
+			activity: (event, details, level) => traceEvent('tape', event, { tape: name, ...details }, level) }
+		return opened
+	}
+	let tape = observe(db)
 	let mountId = tape ? randomUUID() : null
 	let writes = Promise.resolve()
 	let activeRequests = 0
 	const serverId = randomUUID()
+	const liveLog = makeLiveLog(serverId)
 	let statusSequence = 0
 	let activeMaintenance = null
 	let lastMaintenance = null
@@ -426,7 +450,7 @@ function makeServer(db, { library = db ? path.dirname(db.store.filePath) : proce
 		return { state: activeMaintenance ? 'running' : lock ? 'unknown' : last?.state ?? 'idle',
 			server_id: serverId, sequence: ++statusSequence, mount_id: mountId, attached: Boolean(tape), observed_at: now, active: activeMaintenance, last, lock, activity }
 	}
-	const server = http.createServer({ requestTimeout: 0, headersTimeout: 30000 }, async (request, response) => {
+	async function handle(request, response) {
 		response.setHeader('X-Content-Type-Options', 'nosniff')
 		response.setHeader('Cache-Control', 'no-store')
 		response.setHeader('Content-Security-Policy', "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
@@ -440,6 +464,11 @@ function makeServer(db, { library = db ? path.dirname(db.store.filePath) : proce
 			if (request.headers.origin && request.headers.origin !== `http://${host}`) throw new TapeDBError('cross-origin requests are disabled', 403)
 			const url = new URL(request.url, `http://${host}`)
 			rest = url.pathname.startsWith('/rest/v1/')
+			if (url.pathname === logRoute && request.method === 'GET') {
+				const after = url.searchParams.has('after') ? Number(url.searchParams.get('after')) : undefined
+				if (after !== undefined && (!Number.isSafeInteger(after) || after < 0)) throw new TapeDBError('choose a nonnegative log cursor', 400)
+				return send(response, liveLog.snapshot({ after, server: url.searchParams.get('server') }))
+			}
 			if (rest || url.pathname.startsWith('/api/')) {
 				const action = async () => {
 					const key = request.method + ' ' + url.pathname
@@ -472,7 +501,8 @@ function makeServer(db, { library = db ? path.dirname(db.store.filePath) : proce
 							if (create && fs.existsSync(file)) throw new TapeDBError('a tape with that name already exists', 409)
 							if (!create && !fs.statSync(file).isFile()) throw new TapeDBError('choose a tape file', 400)
 							if (!create && tape && tape.store.readOnly === openReadOnly && fs.realpathSync(tape.store.filePath) === file) return send(response, status())
-							try { next = TapeDB.open(file, { create, readOnly: openReadOnly, redundancy: input?.redundancy !== false }) }
+							traceEvent('tape', create ? 'Creating tape' : 'Opening tape', { tape: input.path, read_only: openReadOnly })
+							try { next = observe(TapeDB.open(file, { create, readOnly: openReadOnly, redundancy: input?.redundancy !== false })) }
 							catch (error) {
 								if (error.message === 'no valid v9 tape rows were found') throw new TapeDBError('this file contains no readable TapeStore rows', 422)
 								throw error
@@ -481,6 +511,7 @@ function makeServer(db, { library = db ? path.dirname(db.store.filePath) : proce
 						tape?.close()
 						tape = next
 						mountId = tape ? randomUUID() : null
+						traceEvent('tape', tape ? 'Tape mounted' : 'Tape ejected', { mount_id: mountId, tape: input.path })
 						return send(response, status(), create ? 201 : 200)
 					}
 					if ((key === 'POST /api/upload' || key === 'PUT /api/file') && request.headers['x-tapestore-mount'] !== undefined &&
@@ -513,11 +544,14 @@ function makeServer(db, { library = db ? path.dirname(db.store.filePath) : proce
 						if (released) store.close(false)
 						maintenanceTapeInfo = mounted
 						activeMaintenance = Object.assign(job, { operation, tape: mounted.libraryPath, phase: 'starting', progress: null })
+						traceEvent('maintenance', 'Maintenance started', { operation, tape: mounted.libraryPath, workspace_bytes: workspaceBytes })
 						const publish = event => { if (live && !response.destroyed) response.write(JSON.stringify(event) + '\n') }
 						const update = event => {
 							const now = Date.now()
 							Object.assign(activeMaintenance, { phase: event.phase, stage: event.stage ?? null, segment: event.segment ?? null,
 								total_segments: event.total_segments ?? null, updated_at: now, last_progress_at: now, progress: maintenanceProgress(event) })
+							const { capture, type, phase, ...details } = event
+							traceEvent('maintenance', phase ?? 'Maintenance progress', { operation, ...details })
 							publish(event)
 						}
 						const finish = (state, details) => {
@@ -535,7 +569,7 @@ function makeServer(db, { library = db ? path.dirname(db.store.filePath) : proce
 							const result = await maintenanceRunner({ file: store.filePath, operation, workspaceBytes, destination: output, storeOptions, trace: live }, update)
 							update({ type: 'progress', phase: 'reopening' })
 							if (output && !store.closed) {
-								const next = TapeDB.open(output)
+								const next = observe(TapeDB.open(output))
 								tape.close()
 								tape = next
 								mountId = randomUUID()
@@ -548,6 +582,7 @@ function makeServer(db, { library = db ? path.dirname(db.store.filePath) : proce
 							}
 							const { omitted, segments, unreadable_files, ...summary } = result
 							finish('completed', { result: summary, ...(result.opened && { opened_mount_id: mountId }) })
+							traceEvent('maintenance', 'Maintenance completed', { operation, ...summary })
 							if (!live) return send(response, result)
 							publish({ type: 'result', result })
 						} catch (error) {
@@ -556,6 +591,7 @@ function makeServer(db, { library = db ? path.dirname(db.store.filePath) : proce
 								catch { tape = null; mountId = null }
 							}
 							if (activeMaintenance) finish('failed', { error: error.message, detached: !tape })
+							traceEvent('maintenance', 'Maintenance failed', { operation, message: error.message }, 'error')
 							if (!live) throw error
 							liveError = error
 							publish({ type: 'error', error: error.message })
@@ -574,7 +610,7 @@ function makeServer(db, { library = db ? path.dirname(db.store.filePath) : proce
 					if (!rest && request.headers['x-tapestore-request'] !== 'local') throw new TapeDBError('write requests require X-TapeStore-Request: local', 403)
 					const route = request.method + ' ' + url.pathname
 					const now = Date.now()
-					job = { id: randomUUID(), mount_id: mountId, route,
+					job = { id: requestId() ?? randomUUID(), mount_id: mountId, route,
 						operation: route === 'PUT /api/file' ? 'upload' : rest ? 'rest' : url.pathname.slice(5),
 						collection: url.searchParams.get('collection')?.slice(0, 64) ?? null,
 						state: 'queued', phase: 'waiting', queued_at: now, started_at: null, updated_at: now, last_progress_at: null, progress: null }
@@ -588,10 +624,12 @@ function makeServer(db, { library = db ? path.dirname(db.store.filePath) : proce
 						throw error
 					}
 					queued.add(job)
+					traceEvent(null, 'Request queued', { waiting: queued.size, blocked_by: running?.id ?? null })
 					const work = writes.then(async () => {
 						queued.delete(job)
 						running = job
 						Object.assign(job, { state: 'running', phase: 'processing', mount_id: mountId, started_at: Date.now(), updated_at: Date.now() })
+						traceEvent(null, 'Request started', { waited_ms: job.started_at - job.queued_at, mount_id: mountId })
 						try {
 							await action()
 							finishRequest(job, response, liveError)
@@ -611,13 +649,19 @@ function makeServer(db, { library = db ? path.dirname(db.store.filePath) : proce
 				"sandbox allow-scripts allow-downloads; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 			const [name, type] = asset
 			const contents = await fs.promises.readFile(path.join(__dirname, 'web', name))
+			traceResponse(contents.length)
 			response.writeHead(200, { 'Content-Type': type })
 			response.end(contents)
 		} catch (error) {
+			traceEvent(null, 'Request failed', { status: error.status || 500, code: error.code, message: error.message },
+				error.status && error.status < 500 ? 'warning' : 'error')
 			if (response.headersSent) response.destroy()
 			else send(response, rest ? { code: 'TAPESTORE', message: error.message, details: null, hint: null } : { error: error.message }, error.status || 500)
 		}
-	})
+	}
+	const server = http.createServer({ requestTimeout: 0, headersTimeout: 30000 }, (request, response) => liveLog.trace(request, response, handle))
+	server.once('listening', () => liveLog.add(null, 'system', 'TapeStore listening',
+		{ address: server.address().address, port: server.address().port, tape: tape ? path.basename(tape.store.filePath) : null }))
 	server.once('close', () => {
 		serverClosed = true
 		tape?.close()

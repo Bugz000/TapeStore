@@ -264,6 +264,7 @@ class TapeDB {
 		}
 		for (const [key, value] of staged) this.pending.set(key, value)
 		this.pendingBytes = bytes
+		this.store.options.activity?.('Drafts staged', { records: staged.size, staged_records: this.pending.size, staged_bytes: bytes })
 	}
 
 	flush() {

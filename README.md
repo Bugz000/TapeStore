@@ -25,6 +25,8 @@ The Web UI fills the window. On a wide screen the record editor sits beside the 
 
 The **Tape status** strip stays visible across desktop workspace views. It shows what the server is doing, including upload bytes, queued requests, import progress, and maintenance phases. Open another tab or reload to see the same state. A lock the server cannot attribute appears as unknown.
 
+Open **Maintenance → Live log** for the request-by-request feed. Search by endpoint, request ID, or text, or filter for HTTP API, PostgREST, tape activity, maintenance, and errors. Expand an event to see its details. Select its request ID to trace that request from arrival through packing, writes, and response.
+
 Tapes created with the deployed V9 release will remain readable in future TapeStore releases. Open them as usual and run **Compact tape** when a storage upgrade is available.
 
 ### How it performed on 2,000 real files
@@ -192,6 +194,7 @@ The server listens on loopback for one local user. Write requests under `/api/` 
 | `POST /api/flush`, `/api/discard`, `/api/verify`, `/api/repair` | No body. Verification reads committed data. |
 | `POST /api/maintenance/live` | Streams NDJSON progress and a final result for `{ "operation": "verify" }`, `"repair"`, `"compact"`, or `"recover"`. Compaction accepts `workspaceBytes`. Recovery takes a new `destination` path within the library and opens the verified copy. |
 | `GET /api/maintenance/status` | Read maintenance and HTTP activity, write queue, lock, and recent outcomes. `GET /api/info` includes the same snapshot under `maintenance`. |
+| `GET /api/maintenance/log` | Read the server's in-memory live log. Pass the last returned `cursor` as `after` and `server_id` as `server` to continue reading. |
 | `GET /api/staged`, `POST /api/unstage` | Review staged work or remove one staged key. |
 | `GET /api/maintenance` | Applied settings, desired settings, and a suffix plan. `plan.format_upgrade` describes a pending upgrade and estimates candidate bytes. Optional query parameter `workspace` is in bytes. |
 | `POST /api/maintenance-settings`, `/api/compact` | Queue a settings object or cancel with JSON `null`. Compact takes optional `{ "workspaceBytes": 67108864 }`. If it upgrades the tape, both compaction endpoints return `format_upgrade` and the `previous` backup path. |
@@ -298,6 +301,12 @@ The live view receives events from a maintenance worker while the production eng
 The JSON and live maintenance routes share the same worker lifecycle. `GET /api/maintenance/status` reports `idle`, `running`, `completed`, `failed`, or `unknown`. `server_id` identifies the server runtime, `mount_id` identifies the attached tape session, and `sequence` orders observations. `active` includes the operation ID, tape path, current phase, start and last-update timestamps in Unix milliseconds, and a progress counter when available. Counters identify their unit and have `total: null` when the engine cannot report a total. Counts apply to the reported phase or segment. The API retains the latest result or error for the current mount until the server restarts. Use the original maintenance response for detailed repair and omission lists.
 
 Closing a tab leaves a server maintenance job running. A fresh server runtime starts with a new `server_id`. If a tape lock is present without a registered job, the status is `unknown` and `lock.state` reports `live`, `stale`, or `unknown` based on the lock owner. A live lock only establishes that the recorded process exists. Checking status leaves the lock in place. Verification run outside the Web server does not publish progress to the Web UI.
+
+#### Live log
+
+The live log captures requests served by this process, including workspace assets, HTTP API calls, and PostgreSQL-style HTTP calls to `/rest/v1/`. The `X-TapeStore-Request-Id` response header also appears on related tape and maintenance events. For writes the existing `X-TapeStore-Operation` header uses the same ID. Tape events include staged records, codecs, index packing, offsets, written row and cell counts, syncs, and rollback. Large writes report batches with measured counters and byte offsets. Maintenance jobs report their worker phases.
+
+There are **2,048 recent events** in memory. The feed reports expired events if a reader falls behind. Request previews capture up to 8 KiB, with multipart paths and sizes listed separately and binary bodies shown as a 64-byte hex sample. JSON previews redact credential-like field names, and the request header list excludes credentials. The log can still contain local data from payloads. Use the NDJSON and file tools when you need complete contents. The feed covers PostgreSQL-style traffic handled over HTTP. Native PostgreSQL connections and operations run by separate CLI processes are outside this server's feed.
 
 #### HTTP activity and write queue
 
